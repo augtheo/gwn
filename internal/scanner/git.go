@@ -62,6 +62,12 @@ type WorktreeInfo struct {
 	ClaudeState ClaudeState
 }
 
+type BranchInfo struct {
+	Name       string
+	Remote     bool
+	CheckedOut bool
+}
+
 // ClaudeState is a Claude Code session's last reported turn state, written by
 // hooks (see the "agent" tmux window convention in internal/tmux/session.go)
 // to a per-path status file that gwn reads at scan time.
@@ -149,14 +155,7 @@ func AddWorktree(repoPath, branch string) (string, error) {
 		return "", fmt.Errorf("branch name required")
 	}
 
-	gitDir := repoPath
-	var dest string
-	if dir, ok := bareGitDir(repoPath); ok {
-		gitDir = dir
-		dest = filepath.Join(repoPath, sanitizePathSegment(branch))
-	} else {
-		dest = filepath.Join(filepath.Dir(repoPath), filepath.Base(repoPath)+"-"+sanitizePathSegment(branch))
-	}
+	gitDir, dest := worktreeGitDirAndDest(repoPath, branch)
 
 	if _, err := os.Stat(dest); err == nil {
 		for _, wt := range listWorktrees(gitDir) {
@@ -182,6 +181,103 @@ func AddWorktree(repoPath, branch string) (string, error) {
 		return "", fmt.Errorf("git worktree add: %s", cleanGitOutput(out, err))
 	}
 	return dest, nil
+}
+
+// AddWorktreeFrom creates newBranch as a new local branch starting at baseBranch
+// and checks it out in a new worktree. baseRemote selects origin/baseBranch as
+// the start point; the new branch itself is local and does not track the base.
+func AddWorktreeFrom(repoPath, newBranch, baseBranch string, baseRemote bool) (string, error) {
+	newBranch = strings.TrimSpace(newBranch)
+	baseBranch = strings.TrimSpace(baseBranch)
+	if newBranch == "" {
+		return "", fmt.Errorf("branch name required")
+	}
+	if baseBranch == "" {
+		return "", fmt.Errorf("base branch required")
+	}
+
+	gitDir, dest := worktreeGitDirAndDest(repoPath, newBranch)
+	if _, err := os.Stat(dest); err == nil {
+		for _, wt := range listWorktrees(gitDir) {
+			if wt.Branch == newBranch && samePath(wt.Path, dest) {
+				return dest, nil
+			}
+		}
+		return "", fmt.Errorf("%s already exists", dest)
+	}
+
+	baseRef := baseBranch
+	if baseRemote {
+		baseRef = "origin/" + baseBranch
+	}
+	out, err := exec.Command("git", "-C", gitDir, "worktree", "add", "-b", newBranch, dest, baseRef).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git worktree add: %s", cleanGitOutput(out, err))
+	}
+	return dest, nil
+}
+
+func worktreeGitDirAndDest(repoPath, branch string) (gitDir, dest string) {
+	gitDir = repoPath
+	if dir, ok := bareGitDir(repoPath); ok {
+		gitDir = dir
+		dest = filepath.Join(repoPath, sanitizePathSegment(branch))
+	} else {
+		dest = filepath.Join(filepath.Dir(repoPath), filepath.Base(repoPath)+"-"+sanitizePathSegment(branch))
+	}
+	return gitDir, dest
+}
+
+// ListBranches returns local and already-fetched origin branches that can be
+// used as AddWorktree inputs. Remote branches are reported without the
+// "origin/" prefix, matching AddWorktree's branch parameter.
+func ListBranches(repoPath string) ([]BranchInfo, error) {
+	gitDir := repoPath
+	if dir, ok := bareGitDir(repoPath); ok {
+		gitDir = dir
+	}
+
+	local, err := listRefs(gitDir, "refs/heads/")
+	if err != nil {
+		return nil, err
+	}
+	remote, err := listRefs(gitDir, "refs/remotes/origin/")
+	if err != nil {
+		return nil, err
+	}
+
+	var branches []BranchInfo
+	seen := make(map[string]bool)
+	checkedOut := make(map[string]bool)
+	for _, wt := range listWorktrees(gitDir) {
+		checkedOut[wt.Branch] = true
+	}
+	for _, name := range local {
+		branches = append(branches, BranchInfo{Name: name, CheckedOut: checkedOut[name]})
+		seen[name] = true
+	}
+	for _, name := range remote {
+		if name == "HEAD" || seen[name] {
+			continue
+		}
+		branches = append(branches, BranchInfo{Name: name, Remote: true})
+	}
+	return branches, nil
+}
+
+func listRefs(gitDir, prefix string) ([]string, error) {
+	out, err := exec.Command("git", "-C", gitDir, "for-each-ref", "--format=%(refname)", prefix).Output()
+	if err != nil {
+		return nil, fmt.Errorf("git for-each-ref %s: %w", prefix, err)
+	}
+	var refs []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+		refs = append(refs, strings.TrimPrefix(line, prefix))
+	}
+	return refs, nil
 }
 
 // RemoveWorktree removes the worktree at worktreePath from repoPath (its
@@ -591,9 +687,9 @@ type WorktreeStatus struct {
 // shared repo regardless of which worktree's directory the command runs from.
 func AnnotateWorktree(path, branch string) WorktreeStatus {
 	return WorktreeStatus{
-		Dirty:        hasUncommittedChanges(path),
-		LastCommit:   lastCommitTime(path),
-		MergedLocal:  isMergedToLocalMain(path),
+		Dirty:         hasUncommittedChanges(path),
+		LastCommit:    lastCommitTime(path),
+		MergedLocal:   isMergedToLocalMain(path),
 		PushedRemote:  isPushedToRemote(path, branch),
 		RemoteMissing: remoteBranchMissing(path, branch),
 		ClaudeState:   readClaudeState(path),

@@ -35,6 +35,11 @@ type repoFetchedMsg struct {
 	repoPath string
 	err      error
 }
+type branchListMsg struct {
+	repoPath string
+	branches []scanner.BranchInfo
+	err      error
+}
 
 // bulkDeletedMsg reports the outcome of executeDelete: which repos need
 // their worktree list refreshed (worktree-kind targets), and which
@@ -80,6 +85,14 @@ const (
 	modeVisual
 )
 
+type branchSourceFilter int
+
+const (
+	branchSourceAll branchSourceFilter = iota
+	branchSourceLocal
+	branchSourceOrigin
+)
+
 type Model struct {
 	cfg      *config.Config
 	st       *state.State
@@ -106,6 +119,13 @@ type Model struct {
 
 	creatingWorktree bool
 	createRepoPath   string
+	forkingWorktree  bool
+	forkBase         scanner.BranchInfo
+	branchAll        []scanner.BranchInfo
+	branchFiltered   []scanner.BranchInfo
+	branchCursor     int
+	branchLoading    bool
+	branchSource     branchSourceFilter
 
 	cloningRepo bool
 
@@ -119,9 +139,9 @@ type Model struct {
 	prRepoPath string
 	prAll      []scanner.PRInfo
 	prFiltered []scanner.PRInfo
-	prCursor    int
-	prLoading   bool
-	pruningPRs  int
+	prCursor   int
+	prLoading  bool
+	pruningPRs int
 }
 
 type listItem struct {
@@ -207,7 +227,7 @@ func annotateWorktreesCmd(ws scanner.Workspace) tea.Cmd {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		if m.creatingWorktree {
+		if m.forkingWorktree {
 			switch msg.String() {
 			case "esc", "ctrl+c":
 				m.cancelCreateWorktree()
@@ -218,13 +238,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				repoPath := m.createRepoPath
+				base := m.forkBase
 				m.cancelCreateWorktree()
-				return m, m.createWorktree(repoPath, branch)
+				return m, m.createWorktreeFrom(repoPath, branch, base)
 			default:
 				var cmd tea.Cmd
 				m.input, cmd = m.input.Update(msg)
 				return m, cmd
 			}
+		}
+
+		if m.creatingWorktree {
+			if m.cfg.VimMode && m.mode == modeNormal {
+				return m.updatePickBranchNormal(msg)
+			}
+			return m.updatePickBranchInsert(msg)
 		}
 
 		if m.cloningRepo {
@@ -274,8 +302,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.toggleActiveView()
 			return m, nil
 		case "ctrl+t":
-			m.startCreateWorktree()
-			return m, nil
+			return m, m.startCreateWorktree()
 		case "ctrl+g":
 			m.startCloneRepo()
 			return m, nil
@@ -336,6 +363,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.err = msg.err
 		return m, nil
 
+	case branchListMsg:
+		if !m.creatingWorktree || m.createRepoPath != msg.repoPath {
+			return m, nil
+		}
+		m.branchLoading = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		m.err = nil
+		m.branchAll = msg.branches
+		m.refilterBranches()
+		return m, nil
+
 	case bulkDeletedMsg:
 		m.err = joinErrs(msg.errs)
 		for _, p := range msg.removedPaths {
@@ -392,7 +433,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinnerTickMsg:
-		if len(m.fetchingPaths) == 0 && !m.prLoading {
+		if len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading {
 			return m, nil
 		}
 		m.spinnerFrame++
@@ -683,6 +724,10 @@ func (m Model) View() string {
 	b.WriteString(inputBorder.Width(inputWidth).Render(m.input.View()) + "\n\n")
 
 	switch {
+	case m.forkingWorktree:
+		b.WriteString(styleHints.Render(" creating new branch from "+m.forkBaseLabel()) + "\n")
+	case m.creatingWorktree:
+		b.WriteString(m.renderBranchList() + "\n")
 	case m.pickingPR:
 		b.WriteString(m.renderPRList() + "\n")
 	case m.activeView && len(m.filtered) == 0:
@@ -698,8 +743,10 @@ func (m Model) View() string {
 	switch {
 	case m.err != nil:
 		b.WriteString(lipgloss.NewStyle().Foreground(colRed).Render("  error: "+m.err.Error()) + "\n")
+	case m.forkingWorktree:
+		b.WriteString(styleHints.Render("enter: fork from " + m.forkBaseLabel() + "  esc: cancel"))
 	case m.creatingWorktree:
-		b.WriteString(styleHints.Render("enter: create worktree  esc: cancel"))
+		b.WriteString(styleHints.Render("enter: checkout  ctrl+b: branch from selected  tab: " + m.branchSourceLabel() + "  esc: cancel"))
 	case m.cloningRepo:
 		b.WriteString(styleHints.Render("enter: clone  esc: cancel"))
 	case m.confirmingDelete:
@@ -738,7 +785,7 @@ func (m Model) renderViewTabs() string {
 // listHeight returns the number of item rows that fit in the terminal,
 // matching the layout accounting used by View.
 func (m Model) listHeight() int {
-	h := m.height - 8
+	h := m.height - 10
 	if h < 1 {
 		h = 1
 	}
@@ -950,6 +997,69 @@ func (m Model) renderPRList() string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+func (m Model) renderBranchList() string {
+	if m.branchLoading && len(m.branchAll) == 0 {
+		return styleHints.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " loading branches...")
+	}
+	if len(m.branchFiltered) == 0 {
+		query := strings.TrimSpace(m.input.Value())
+		if query != "" {
+			return styleHints.Render(" no matching branch - enter creates " + query)
+		}
+		return styleHints.Render(" no branches found - type a new branch name")
+	}
+
+	height := m.listHeight() - 1
+	if height < 1 {
+		height = 1
+	}
+	start, end := 0, len(m.branchFiltered)
+	if end > height {
+		start = m.branchCursor - height/2
+		if start < 0 {
+			start = 0
+		}
+		end = start + height
+		if end > len(m.branchFiltered) {
+			end = len(m.branchFiltered)
+			start = end - height
+			if start < 0 {
+				start = 0
+			}
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(styleHints.Render(" branches: "+m.branchSourceLabel()) + "\n")
+	for i := start; i < end; i++ {
+		branch := m.branchFiltered[i]
+		body := " " + branch.Name
+		kind := styleBranch.Render(" local")
+		if branch.Remote {
+			kind = styleBranch.Render(" origin")
+		} else if branch.CheckedOut {
+			kind = styleBranch.Render(" checked out")
+		}
+		if i == m.branchCursor {
+			b.WriteString(styleSelected.Render(body) + kind + "\n")
+		} else {
+			b.WriteString(styleNormal.Render(body) + kind + "\n")
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func (m Model) branchSourceLabel() string {
+	switch m.branchSource {
+	case branchSourceLocal:
+		return "local"
+	case branchSourceOrigin:
+		return "origin"
+	default:
+		return "all"
+	}
+}
+
 // humanizeSince renders t as a short relative age, e.g. "2h ago", "3d ago".
 func humanizeSince(t time.Time) string {
 	d := time.Since(t)
@@ -1043,19 +1153,18 @@ func canExpand(ws scanner.Workspace) bool {
 	return len(ws.Worktrees) > 1
 }
 
-func (m *Model) startCreateWorktree() {
+func (m *Model) startCreateWorktree() tea.Cmd {
 	if m.cursor >= len(m.filtered) {
-		return
+		return nil
 	}
 	item := m.filtered[m.cursor]
 	if item.ws.Type != scanner.TypeGitRepo {
-		return
+		return nil
 	}
-	prefill := m.cfg.BranchPrefixFor(item.ws.Path)
-	if prefill != "" {
-		prefill += "/"
-	}
-	m.beginWorktreePrompt(item.ws.Path, item.ws.Name, prefill)
+	m.beginWorktreePrompt(item.ws.Path, item.ws.Name, "")
+	m.branchLoading = true
+	m.spinnerFrame = 0
+	return m.loadBranches(item.ws.Path)
 }
 
 // beginWorktreePrompt switches the search box into branch-entry mode for
@@ -1063,19 +1172,41 @@ func (m *Model) startCreateWorktree() {
 // default branch right after cloning).
 func (m *Model) beginWorktreePrompt(repoPath, repoName, prefill string) {
 	m.creatingWorktree = true
+	m.forkingWorktree = false
 	m.createRepoPath = repoPath
+	m.forkBase = scanner.BranchInfo{}
+	m.err = nil
+	m.branchAll = nil
+	m.branchFiltered = nil
+	m.branchCursor = 0
+	m.branchLoading = false
+	m.branchSource = branchSourceAll
 	m.input.SetValue(prefill)
 	m.input.CursorEnd()
-	m.input.Placeholder = "new worktree branch for " + repoName + "..."
-	m.input.Focus()
+	m.input.Placeholder = "filter branches for " + repoName + "..."
+	m.restoreFocusForMode()
 }
 
 func (m *Model) cancelCreateWorktree() {
 	m.creatingWorktree = false
+	m.forkingWorktree = false
 	m.createRepoPath = ""
+	m.forkBase = scanner.BranchInfo{}
+	m.branchAll = nil
+	m.branchFiltered = nil
+	m.branchCursor = 0
+	m.branchLoading = false
+	m.branchSource = branchSourceAll
 	m.input.SetValue("")
-	m.input.Placeholder = "search workspaces..."
+	m.input.Placeholder = m.searchPlaceholder()
 	m.restoreFocusForMode()
+}
+
+func (m Model) searchPlaceholder() string {
+	if m.activeView {
+		return "search active worktrees..."
+	}
+	return "search workspaces..."
 }
 
 // restoreFocusForMode re-applies vim mode's focus invariant (input focused
@@ -1093,6 +1224,197 @@ func (m Model) createWorktree(repoPath, branch string) tea.Cmd {
 		_, err := scanner.AddWorktree(repoPath, branch)
 		return worktreeCreatedMsg{repoPath: repoPath, err: err}
 	}
+}
+
+func (m Model) createWorktreeFrom(repoPath, branch string, base scanner.BranchInfo) tea.Cmd {
+	return func() tea.Msg {
+		_, err := scanner.AddWorktreeFrom(repoPath, branch, base.Name, base.Remote)
+		return worktreeCreatedMsg{repoPath: repoPath, err: err}
+	}
+}
+
+func (m Model) loadBranches(repoPath string) tea.Cmd {
+	load := func() tea.Msg {
+		branches, err := scanner.ListBranches(repoPath)
+		return branchListMsg{repoPath: repoPath, branches: branches, err: err}
+	}
+	return tea.Batch(load, spinnerTick())
+}
+
+func (m Model) updatePickBranchNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "ctrl+c", "q":
+		m.cancelCreateWorktree()
+		return m, nil
+	case "i", "a":
+		m.mode = modeInsert
+		m.input.CursorEnd()
+		return m, m.input.Focus()
+	case "/":
+		m.input.SetValue("")
+		m.refilterBranches()
+		m.mode = modeInsert
+		return m, m.input.Focus()
+	case "enter":
+		return m.confirmPickBranch()
+	case "ctrl+b":
+		m.startForkSelectedBranch()
+		return m, nil
+	case "tab":
+		m.toggleBranchSource()
+		return m, nil
+	case "j", "down", "ctrl+j":
+		m.moveBranchCursor(1)
+		return m, nil
+	case "k", "up", "ctrl+p", "ctrl+k":
+		m.moveBranchCursor(-1)
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) updatePickBranchInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		if m.cfg.VimMode {
+			m.mode = modeNormal
+			m.input.Blur()
+			return m, nil
+		}
+		m.cancelCreateWorktree()
+		return m, nil
+	case "ctrl+c":
+		m.cancelCreateWorktree()
+		return m, nil
+	case "enter":
+		return m.confirmPickBranch()
+	case "ctrl+b":
+		m.startForkSelectedBranch()
+		return m, nil
+	case "tab":
+		m.toggleBranchSource()
+		return m, nil
+	case "up", "ctrl+p":
+		m.moveBranchCursor(-1)
+		return m, nil
+	case "down", "ctrl+n", "ctrl+j":
+		m.moveBranchCursor(1)
+		return m, nil
+	default:
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		m.refilterBranches()
+		return m, cmd
+	}
+}
+
+func (m Model) confirmPickBranch() (tea.Model, tea.Cmd) {
+	branch := strings.TrimSpace(m.input.Value())
+	if len(m.branchFiltered) > 0 {
+		selected := m.branchFiltered[m.branchCursor]
+		if selected.CheckedOut {
+			m.err = fmt.Errorf("%s is already checked out; use ctrl+b to branch from it", selected.Name)
+			return m, nil
+		}
+		branch = selected.Name
+	}
+	if branch == "" {
+		return m, nil
+	}
+	repoPath := m.createRepoPath
+	m.cancelCreateWorktree()
+	return m, m.createWorktree(repoPath, branch)
+}
+
+func (m *Model) startForkSelectedBranch() {
+	if len(m.branchFiltered) == 0 {
+		return
+	}
+	base := m.branchFiltered[m.branchCursor]
+	prefill := m.cfg.BranchPrefixFor(m.createRepoPath)
+	if prefill != "" {
+		prefill += "/"
+	}
+	m.forkBase = base
+	m.forkingWorktree = true
+	m.creatingWorktree = false
+	m.err = nil
+	m.input.SetValue(prefill)
+	m.input.CursorEnd()
+	m.input.Placeholder = "new branch from " + m.forkBaseLabel() + "..."
+	m.input.Focus()
+}
+
+func (m Model) forkBaseLabel() string {
+	if m.forkBase.Remote {
+		return "origin/" + m.forkBase.Name
+	}
+	return m.forkBase.Name
+}
+
+func (m *Model) moveBranchCursor(delta int) {
+	if len(m.branchFiltered) == 0 {
+		return
+	}
+	m.branchCursor += delta
+	if m.branchCursor < 0 {
+		m.branchCursor = 0
+	}
+	if m.branchCursor > len(m.branchFiltered)-1 {
+		m.branchCursor = len(m.branchFiltered) - 1
+	}
+}
+
+func (m *Model) toggleBranchSource() {
+	m.branchSource = (m.branchSource + 1) % 3
+	m.branchCursor = 0
+	m.refilterBranches()
+}
+
+func (m *Model) refilterBranches() {
+	query := m.input.Value()
+	candidates := m.branchSourceFiltered()
+	if query == "" {
+		m.branchFiltered = candidates
+		if m.branchCursor >= len(m.branchFiltered) {
+			m.branchCursor = 0
+		}
+		return
+	}
+
+	labels := make([]string, len(candidates))
+	for i, branch := range candidates {
+		prefix := "local"
+		if branch.Remote {
+			prefix = "origin"
+		}
+		labels[i] = prefix + " " + branch.Name
+	}
+	matches := fuzzy.Find(query, labels)
+	filtered := make([]scanner.BranchInfo, 0, len(matches))
+	for _, match := range matches {
+		filtered = append(filtered, candidates[match.Index])
+	}
+	m.branchFiltered = filtered
+	if m.branchCursor >= len(m.branchFiltered) {
+		m.branchCursor = 0
+	}
+}
+
+func (m Model) branchSourceFiltered() []scanner.BranchInfo {
+	if m.branchSource == branchSourceAll {
+		return m.branchAll
+	}
+	filtered := make([]scanner.BranchInfo, 0, len(m.branchAll))
+	for _, branch := range m.branchAll {
+		if m.branchSource == branchSourceLocal && !branch.Remote {
+			filtered = append(filtered, branch)
+		}
+		if m.branchSource == branchSourceOrigin && branch.Remote {
+			filtered = append(filtered, branch)
+		}
+	}
+	return filtered
 }
 
 // startDeleteWorktree arms the delete confirmation for the selected worktree
@@ -1412,9 +1734,9 @@ func spinnerTick() tea.Cmd {
 // infrastructure (dirty/unpushed warnings, tmux session kill, state removal).
 func (m *Model) startPruneMerged() tea.Cmd {
 	type prTarget struct {
-		ws   scanner.Workspace
-		idx  int
-		prN  int
+		ws  scanner.Workspace
+		idx int
+		prN int
 	}
 
 	var immediate []deleteTarget
