@@ -77,6 +77,9 @@ var (
 	styleLastCommit = lipgloss.NewStyle().
 			Foreground(colOverlay)
 
+	styleResource = lipgloss.NewStyle().
+			Foreground(colYellow)
+
 	styleClaudeWaiting = lipgloss.NewStyle().
 				Foreground(colGreen)
 

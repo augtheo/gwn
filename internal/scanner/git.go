@@ -34,6 +34,8 @@ type Workspace struct {
 	// set after reconcile with state
 	TmuxSession string
 	HasSession  bool
+	MemoryBytes uint64
+	CPUPercent  float64
 	// ClaudeState is the last known turn state of a Claude Code session
 	// running at Path, reported via hooks. Only meaningful when HasSession.
 	ClaudeState ClaudeState
@@ -44,6 +46,8 @@ type WorktreeInfo struct {
 	Branch      string
 	TmuxSession string
 	HasSession  bool
+	MemoryBytes uint64
+	CPUPercent  float64
 	// Dirty is true if the worktree has uncommitted changes (tracked or untracked).
 	Dirty bool
 	// MergedLocal is true if HEAD is an ancestor of the repo's local main/master branch.

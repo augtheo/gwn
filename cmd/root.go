@@ -88,6 +88,7 @@ func pruneOrphaned(st *state.State) bool {
 func reconcile(workspaces []scanner.Workspace, st *state.State) {
 	activeSessions := make(map[string]bool)
 	sessions, _ := tmux.ListSessions()
+	resources, _ := tmux.SessionResourceUsage()
 	for _, s := range sessions {
 		activeSessions[s] = true
 	}
@@ -97,6 +98,8 @@ func reconcile(workspaces []scanner.Workspace, st *state.State) {
 		if ws.TmuxSession != "" && activeSessions[ws.TmuxSession] {
 			workspaces[i].HasSession = true
 			workspaces[i].TmuxSession = ws.TmuxSession
+			workspaces[i].MemoryBytes = resources[ws.TmuxSession].MemoryBytes
+			workspaces[i].CPUPercent = resources[ws.TmuxSession].CPUPercent
 		}
 		for j := range workspaces[i].Worktrees {
 			wt := workspaces[i].Worktrees[j]
@@ -105,6 +108,8 @@ func reconcile(workspaces []scanner.Workspace, st *state.State) {
 				if stWs.TmuxSession != "" && activeSessions[stWs.TmuxSession] {
 					workspaces[i].Worktrees[j].HasSession = true
 					workspaces[i].Worktrees[j].TmuxSession = stWs.TmuxSession
+					workspaces[i].Worktrees[j].MemoryBytes = resources[stWs.TmuxSession].MemoryBytes
+					workspaces[i].Worktrees[j].CPUPercent = resources[stWs.TmuxSession].CPUPercent
 				}
 			}
 		}

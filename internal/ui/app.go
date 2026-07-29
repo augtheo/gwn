@@ -76,6 +76,10 @@ type worktreeStatusMsg struct {
 	worktreePath string
 	status       scanner.WorktreeStatus
 }
+type resourceUsageMsg struct {
+	usage map[string]tmux.ResourceUsage
+	err   error
+}
 
 type mode int
 
@@ -198,7 +202,7 @@ func New(cfg *config.Config, st *state.State, workspaces []scanner.Workspace) Mo
 }
 
 func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{textinput.Blink}
+	cmds := []tea.Cmd{textinput.Blink, resourceUsageCmd()}
 	for _, ws := range m.all {
 		cmds = append(cmds, annotateWorktreesCmd(ws))
 	}
@@ -431,6 +435,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case worktreeStatusMsg:
 		m.applyWorktreeStatus(msg)
 		return m, nil
+
+	case resourceUsageMsg:
+		if msg.err == nil {
+			m.applyResourceUsage(msg.usage)
+		}
+		return m, resourceUsageTick()
 
 	case spinnerTickMsg:
 		if len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading {
@@ -838,13 +848,14 @@ func (m Model) renderItem(i int) string {
 			dot = styleSessionActive.Render(" " + iconDot)
 		}
 		claude := m.renderClaudeHint(wt.HasSession, wt.ClaudeState)
+		usage := m.renderResourceUsage(wt.HasSession, wt.MemoryBytes, wt.CPUPercent)
 		switch {
 		case selected:
-			return styleWorktreeSelected.Render(body) + status + dot + claude
+			return styleWorktreeSelected.Render(body) + status + usage + dot + claude
 		case inVisual:
-			return styleWorktreeVisual.Render(body) + status + dot + claude
+			return styleWorktreeVisual.Render(body) + status + usage + dot + claude
 		}
-		return styleWorktreeItem.Render(body) + status + dot + claude
+		return styleWorktreeItem.Render(body) + status + usage + dot + claude
 	}
 
 	icon := m.icon(ws)
@@ -874,22 +885,48 @@ func (m Model) renderItem(i int) string {
 		dot = styleSpinner.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
 	}
 	claude := m.renderClaudeHint(ws.HasSession, ws.ClaudeState)
+	usage := m.renderResourceUsage(ws.HasSession, ws.MemoryBytes, ws.CPUPercent)
 
 	switch {
 	case selected:
-		bodyWidth := m.width - 2 - lipgloss.Width(branch) - lipgloss.Width(dot) - lipgloss.Width(claude)
+		bodyWidth := m.width - 2 - lipgloss.Width(branch) - lipgloss.Width(usage) - lipgloss.Width(dot) - lipgloss.Width(claude)
 		if bodyWidth < lipgloss.Width(body) {
 			bodyWidth = lipgloss.Width(body)
 		}
-		return styleSelected.Width(bodyWidth).Render(body) + branch + dot + claude
+		return styleSelected.Width(bodyWidth).Render(body) + branch + usage + dot + claude
 	case inVisual:
-		bodyWidth := m.width - 2 - lipgloss.Width(branch) - lipgloss.Width(dot) - lipgloss.Width(claude)
+		bodyWidth := m.width - 2 - lipgloss.Width(branch) - lipgloss.Width(usage) - lipgloss.Width(dot) - lipgloss.Width(claude)
 		if bodyWidth < lipgloss.Width(body) {
 			bodyWidth = lipgloss.Width(body)
 		}
-		return styleVisual.Width(bodyWidth).Render(body) + branch + dot + claude
+		return styleVisual.Width(bodyWidth).Render(body) + branch + usage + dot + claude
 	}
-	return styleNormal.Render(body) + branch + dot + claude
+	return styleNormal.Render(body) + branch + usage + dot + claude
+}
+
+func (m Model) renderResourceUsage(hasSession bool, memoryBytes uint64, cpuPercent float64) string {
+	if !hasSession || (memoryBytes == 0 && cpuPercent == 0) {
+		return ""
+	}
+	return styleResource.Render(fmt.Sprintf(" %s %.0f%%", humanizeBytes(memoryBytes), cpuPercent))
+}
+
+func humanizeBytes(bytes uint64) string {
+	const unit = 1024
+	if bytes < unit {
+		return fmt.Sprintf("%dB", bytes)
+	}
+	value := float64(bytes)
+	for _, suffix := range []string{"K", "M", "G", "T"} {
+		value /= unit
+		if value < unit || suffix == "T" {
+			if value >= 10 {
+				return fmt.Sprintf("%.0f%s", value, suffix)
+			}
+			return fmt.Sprintf("%.1f%s", value, suffix)
+		}
+	}
+	return fmt.Sprintf("%dB", bytes)
 }
 
 // renderClaudeHint renders a small indicator of a workspace's Claude Code
@@ -1725,6 +1762,19 @@ func spinnerTick() tea.Cmd {
 	})
 }
 
+func resourceUsageTick() tea.Cmd {
+	return tea.Tick(5*time.Second, func(time.Time) tea.Msg {
+		return resourceUsageCmd()()
+	})
+}
+
+func resourceUsageCmd() tea.Cmd {
+	return func() tea.Msg {
+		usage, err := tmux.SessionResourceUsage()
+		return resourceUsageMsg{usage: usage, err: err}
+	}
+}
+
 // startPruneMerged implements Ctrl+P: it collects every worktree that can
 // be safely cleaned up — those whose HEAD is merged to local main/master
 // (MergedLocal), those whose remote-tracking ref has disappeared after a
@@ -1796,11 +1846,15 @@ func (m *Model) refreshWorkspace(path string) tea.Cmd {
 		fresh := scanner.Rescan(path)
 		fresh.HasSession = old.HasSession
 		fresh.TmuxSession = old.TmuxSession
+		fresh.MemoryBytes = old.MemoryBytes
+		fresh.CPUPercent = old.CPUPercent
 		for j := range fresh.Worktrees {
 			for _, ow := range old.Worktrees {
 				if ow.Path == fresh.Worktrees[j].Path {
 					fresh.Worktrees[j].HasSession = ow.HasSession
 					fresh.Worktrees[j].TmuxSession = ow.TmuxSession
+					fresh.Worktrees[j].MemoryBytes = ow.MemoryBytes
+					fresh.Worktrees[j].CPUPercent = ow.CPUPercent
 					break
 				}
 			}
@@ -1842,6 +1896,25 @@ func (m *Model) applyWorktreeStatus(msg worktreeStatusMsg) {
 			break
 		}
 		break
+	}
+	m.refilter()
+}
+
+func (m *Model) applyResourceUsage(usage map[string]tmux.ResourceUsage) {
+	for i := range m.all {
+		if m.all[i].HasSession {
+			u := usage[m.all[i].TmuxSession]
+			m.all[i].MemoryBytes = u.MemoryBytes
+			m.all[i].CPUPercent = u.CPUPercent
+		}
+		for j := range m.all[i].Worktrees {
+			if !m.all[i].Worktrees[j].HasSession {
+				continue
+			}
+			u := usage[m.all[i].Worktrees[j].TmuxSession]
+			m.all[i].Worktrees[j].MemoryBytes = u.MemoryBytes
+			m.all[i].Worktrees[j].CPUPercent = u.CPUPercent
+		}
 	}
 	m.refilter()
 }

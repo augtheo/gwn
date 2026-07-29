@@ -3,8 +3,14 @@ package tmux
 import (
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 )
+
+type ResourceUsage struct {
+	MemoryBytes uint64
+	CPUPercent  float64
+}
 
 func InsideTmux() bool {
 	return os.Getenv("TMUX") != ""
@@ -84,4 +90,100 @@ func ListSessions() ([]string, error) {
 		}
 	}
 	return sessions, nil
+}
+
+func SessionResourceUsage() (map[string]ResourceUsage, error) {
+	panes, err := exec.Command("tmux", "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}").Output()
+	if err != nil {
+		return nil, err
+	}
+	procs, err := listProcesses()
+	if err != nil {
+		return nil, err
+	}
+
+	children := make(map[int][]int)
+	for pid, p := range procs {
+		children[p.ppid] = append(children[p.ppid], pid)
+	}
+
+	usage := make(map[string]ResourceUsage)
+	seen := make(map[string]map[int]bool)
+	for _, line := range strings.Split(strings.TrimSpace(string(panes)), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		session := parts[0]
+		pid, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil {
+			continue
+		}
+		if seen[session] == nil {
+			seen[session] = make(map[int]bool)
+		}
+		addProcessTree(session, pid, procs, children, seen[session], usage)
+	}
+	return usage, nil
+}
+
+type processInfo struct {
+	ppid int
+	rss  uint64
+	cpu  float64
+}
+
+func listProcesses() (map[int]processInfo, error) {
+	out, err := exec.Command("ps", "-axo", "pid=,ppid=,rss=,pcpu=").Output()
+	if err != nil {
+		return nil, err
+	}
+	procs := make(map[int]processInfo)
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 4 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil {
+			continue
+		}
+		ppid, err := strconv.Atoi(fields[1])
+		if err != nil {
+			continue
+		}
+		rssKB, err := strconv.ParseUint(fields[2], 10, 64)
+		if err != nil {
+			continue
+		}
+		cpu, err := strconv.ParseFloat(fields[3], 64)
+		if err != nil {
+			continue
+		}
+		procs[pid] = processInfo{ppid: ppid, rss: rssKB * 1024, cpu: cpu}
+	}
+	return procs, nil
+}
+
+func addProcessTree(session string, root int, procs map[int]processInfo, children map[int][]int, seen map[int]bool, usage map[string]ResourceUsage) {
+	stack := []int{root}
+	for len(stack) > 0 {
+		pid := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[pid] {
+			continue
+		}
+		seen[pid] = true
+
+		if p, ok := procs[pid]; ok {
+			u := usage[session]
+			u.MemoryBytes += p.rss
+			u.CPUPercent += p.cpu
+			usage[session] = u
+		}
+		stack = append(stack, children[pid]...)
+	}
 }
