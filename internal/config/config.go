@@ -9,21 +9,22 @@ import (
 )
 
 type Config struct {
-	ScanPaths        []string           `toml:"scan_paths"`
-	ScanDepth        int                `toml:"scan_depth"`
-	Editor           string             `toml:"editor"`
-	Assistant        string             `toml:"assistant"`
-	SessionPrefix    string             `toml:"session_prefix"`
-	AutoAttachSingle bool               `toml:"auto_attach_single"`
-	NerdFontIcons    bool               `toml:"nerd_font_icons"`
-	VimMode          bool               `toml:"vim_mode"`
-	DefaultGitHost   string             `toml:"default_git_host"`
-	CloneProtocol    string             `toml:"clone_protocol"`
-	ReviewCommand    string             `toml:"review_command"`
-	DiffCommand      string             `toml:"diff_command"`
-	BranchPrefixes   []BranchPrefixRule `toml:"branch_prefixes"`
-	AssistantRules   []AssistantRule    `toml:"assistant_rules"`
-	Appearance       Appearance         `toml:"appearance"`
+	ScanPaths           []string           `toml:"scan_paths"`
+	ScanDepth           int                `toml:"scan_depth"`
+	Editor              string             `toml:"editor"`
+	Assistant           string             `toml:"assistant"`
+	SessionPrefix       string             `toml:"session_prefix"`
+	AutoAttachSingle    bool               `toml:"auto_attach_single"`
+	NerdFontIcons       bool               `toml:"nerd_font_icons"`
+	VimMode             bool               `toml:"vim_mode"`
+	DefaultGitHost      string             `toml:"default_git_host"`
+	CloneProtocol       string             `toml:"clone_protocol"`
+	ReviewCommand       string             `toml:"review_command"`
+	ReviewImportCommand string             `toml:"review_import_command"`
+	DiffCommand         string             `toml:"diff_command"`
+	BranchPrefixes      []BranchPrefixRule `toml:"branch_prefixes"`
+	AssistantRules      []AssistantRule    `toml:"assistant_rules"`
+	Appearance          Appearance         `toml:"appearance"`
 }
 
 // BranchPrefixRule auto-prefixes new branch names (in the Ctrl+T prompt) for
@@ -138,19 +139,20 @@ func expandHome(path string) string {
 
 func defaults() *Config {
 	return &Config{
-		ScanPaths:        []string{"~/projects"},
-		ScanDepth:        1,
-		Editor:           "nvim .",
-		Assistant:        "claude",
-		SessionPrefix:    "",
-		AutoAttachSingle: true,
-		NerdFontIcons:    true,
-		VimMode:          true,
-		DefaultGitHost:   "github.com",
-		CloneProtocol:    "https",
-		ReviewCommand:    "gh pr diff {pr} | hunk patch",
-		DiffCommand:      "git diff | hunk patch",
-		Appearance:       Appearance{Theme: "mocha"},
+		ScanPaths:           []string{"~/projects"},
+		ScanDepth:           1,
+		Editor:              "nvim .",
+		Assistant:           "claude",
+		SessionPrefix:       "",
+		AutoAttachSingle:    true,
+		NerdFontIcons:       true,
+		VimMode:             true,
+		DefaultGitHost:      "github.com",
+		CloneProtocol:       "https",
+		ReviewCommand:       "hunk diff --watch origin/main...HEAD",
+		ReviewImportCommand: "hunk-gh-import-review {pr} --format apply | hunk session comment apply --stdin --repo .",
+		DiffCommand:         "hunk diff --watch",
+		Appearance:          Appearance{Theme: "mocha"},
 	}
 }
 

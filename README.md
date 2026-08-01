@@ -101,8 +101,8 @@ nerd_font_icons   = true  # set false if your terminal doesn't have Nerd Fonts
 vim_mode          = true  # start in modal Normal mode; false = classic always-typing search
 default_git_host  = "github.com" # host assumed for "owner/repo" shorthand with Ctrl+G
 clone_protocol    = "https"      # "https" or "ssh" — used to build the clone URL for shorthand forms
-review_command    = "gh pr diff {pr} | hunk patch" # run in the "diff" window after Ctrl+R checkout; {pr} is the PR number
-diff_command      = "git diff | hunk patch"        # run in the "diff" window otherwise
+review_command    = "hunk diff --watch origin/main...HEAD" # run in the "diff" window after Ctrl+R checkout; {pr} is available for commands that need the PR number
+diff_command      = "hunk diff --watch"                    # run in the "diff" window otherwise
 
 # Auto-prefix new branch names (Ctrl+T) for repos under a given path.
 # Matched by longest path prefix; repos outside all of these get no prefix.
@@ -220,11 +220,11 @@ This bare + worktree layout is the recommended way to work with a repo in `gwn`:
 
 1. `gwn` fetches the repo's open PRs via `gh pr list` and shows a picker (number, title, author). Type to fuzzy-filter, `↑`/`↓` to move.
 2. `Enter` on a PR fetches its head ref (`git fetch origin pull/<n>/head:pr-<n>`) and creates a worktree for it — same underlying mechanism as `Ctrl+T`, just skipping the branch-name prompt.
-3. The tmux session opens automatically with its `diff` window running `review_command` (default `gh pr diff <n> | hunk patch`), a live [`hunk`](https://github.com/modem-dev/hunk) review session for that diff.
+3. The tmux session opens automatically with its `diff` window running `review_command` (default `hunk diff --watch origin/main...HEAD`), a live [`hunk`](https://github.com/modem-dev/hunk) review session for that diff.
 
 From there:
 - Use the `agent` window's assistant to review — e.g. Claude Code's `review` skill.
-- Leave inline comments directly in the `diff` window's `hunk` session as you scroll. Claude Code's bundled `hunk-review` skill can also drive that same live session from the `agent` window (`hunk session review`, `navigate`, `comment add`) to narrate the diff and leave notes for you as you watch — since `gh pr diff | hunk patch` starts a stdin-patch session with no associated repo, session selection auto-resolves (it's the only session for that worktree) or falls back to `hunk session list --json` to find it by `sessionId`/`cwd`.
+- Leave inline comments directly in the `diff` window's `hunk` session as you scroll. Claude Code's bundled `hunk-review` skill can also drive that same live session from the `agent` window (`hunk session review`, `navigate`, `comment add`) to narrate the diff and leave notes for you as you watch.
 
 ## How sessions work
 

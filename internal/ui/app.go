@@ -35,6 +35,10 @@ type repoFetchedMsg struct {
 	repoPath string
 	err      error
 }
+type reviewImportedMsg struct {
+	dir string
+	err error
+}
 type branchListMsg struct {
 	repoPath string
 	branches []scanner.BranchInfo
@@ -136,8 +140,9 @@ type Model struct {
 	confirmingDelete bool
 	deleteTargets    []deleteTarget
 
-	fetchingPaths map[string]bool
-	spinnerFrame  int
+	fetchingPaths   map[string]bool
+	spinnerFrame    int
+	importingReview bool
 
 	pickingPR  bool
 	prRepoPath string
@@ -315,6 +320,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.startFetchVisualSelection()
 			}
 			return m, m.startFetch()
+		case "ctrl+i":
+			return m, m.startImportReview()
 		case "ctrl+x":
 			m.startDeleteWorktree()
 			return m, nil
@@ -364,6 +371,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case repoFetchedMsg:
 		delete(m.fetchingPaths, msg.repoPath)
+		m.err = msg.err
+		return m, nil
+
+	case reviewImportedMsg:
+		m.importingReview = false
 		m.err = msg.err
 		return m, nil
 
@@ -443,7 +455,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, resourceUsageTick()
 
 	case spinnerTickMsg:
-		if len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading {
+		if len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading && !m.importingReview {
 			return m, nil
 		}
 		m.spinnerFrame++
@@ -768,12 +780,12 @@ func (m Model) View() string {
 			styleHints.Render(" j/k gg/G ^d/^u: extend  d: delete selected  ^f: fetch selected  esc/V: cancel"))
 	case m.cfg.VimMode && m.mode == modeNormal:
 		b.WriteString(lipgloss.NewStyle().Foreground(colBlue).Bold(true).Render(" NORMAL ") +
-			styleHints.Render(" i//: search  j/k gg/G ^d/^u: move  enter/l: open  h: collapse  V: visual  dd: delete  tab: active view  ^t/^g/^f/^x/^r/^p: worktree/clone/fetch/delete/review/prune  q: quit"))
+			styleHints.Render(" i//: search  j/k gg/G ^d/^u: move  enter/l: open  h: collapse  V: visual  dd: delete  tab: active view  ^t/^g/^f/^i/^x/^r/^p: worktree/clone/fetch/import/delete/review/prune  q: quit"))
 	case m.cfg.VimMode:
 		b.WriteString(lipgloss.NewStyle().Foreground(colGreen).Bold(true).Render(" INSERT ") +
-			styleHints.Render(" esc: normal mode  enter: open  tab: active view  ↑↓: navigate  ^t/^g/^f/^x/^r/^p: worktree/clone/fetch/delete/review/prune"))
+			styleHints.Render(" esc: normal mode  enter: open  tab: active view  ↑↓: navigate  ^t/^g/^f/^i/^x/^r/^p: worktree/clone/fetch/import/delete/review/prune"))
 	default:
-		b.WriteString(styleHints.Render("enter: open  tab: active view  ctrl+t: new worktree  ctrl+g: clone repo  ctrl+f: fetch  ctrl+x: delete worktree  ctrl+r: review PRs  ctrl+p: prune merged  ↑↓: navigate  esc/ctrl+c: quit"))
+		b.WriteString(styleHints.Render("enter: open  tab: active view  ctrl+t: new worktree  ctrl+g: clone repo  ctrl+f: fetch  ctrl+i: import review  ctrl+x: delete worktree  ctrl+r: review PRs  ctrl+p: prune merged  ↑↓: navigate  esc/ctrl+c: quit"))
 	}
 
 	return b.String()
@@ -846,6 +858,9 @@ func (m Model) renderItem(i int) string {
 		dot := styleSessionNone.Render(" " + iconDot)
 		if wt.HasSession {
 			dot = styleSessionActive.Render(" " + iconDot)
+		}
+		if m.importingReview && selected {
+			dot = styleSpinner.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
 		}
 		claude := m.renderClaudeHint(wt.HasSession, wt.ClaudeState)
 		usage := m.renderResourceUsage(wt.HasSession, wt.MemoryBytes, wt.CPUPercent)
@@ -1754,6 +1769,40 @@ func (m *Model) startFetchMany(paths []string) tea.Cmd {
 	m.spinnerFrame = 0
 	cmds = append(cmds, spinnerTick())
 	return tea.Batch(cmds...)
+}
+
+func (m *Model) startImportReview() tea.Cmd {
+	if m.cursor >= len(m.filtered) || m.importingReview {
+		return nil
+	}
+	item := m.filtered[m.cursor]
+	if item.wtIdx < 0 {
+		m.err = fmt.Errorf("select a PR worktree to import review comments")
+		return nil
+	}
+	wt := item.ws.Worktrees[item.wtIdx]
+	cmdline := scanner.ReviewWindow(wt.Branch, m.cfg.ReviewImportCommand)
+	if cmdline == "" {
+		m.err = fmt.Errorf("%s is not a PR worktree", wt.Branch)
+		return nil
+	}
+	m.err = nil
+	m.importingReview = true
+	m.spinnerFrame = 0
+	dir := wt.Path
+	return tea.Batch(func() tea.Msg {
+		cmd := exec.Command("sh", "-c", cmdline)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			msg := strings.TrimSpace(string(out))
+			if msg == "" {
+				msg = err.Error()
+			}
+			return reviewImportedMsg{dir: dir, err: fmt.Errorf("import review comments: %s", msg)}
+		}
+		return reviewImportedMsg{dir: dir}
+	}, spinnerTick())
 }
 
 func spinnerTick() tea.Cmd {
