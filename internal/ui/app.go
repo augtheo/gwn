@@ -844,7 +844,7 @@ func (m Model) renderItem(i int) string {
 	if item.wtIdx >= 0 {
 		wt := ws.Worktrees[item.wtIdx]
 		label := wt.Branch
-		if m.activeView {
+		if m.activeView || item.parentIdx < 0 {
 			label = ws.Name + " / " + wt.Branch
 		}
 		// Plain text body first, coloured parts appended outside the style render
@@ -1997,37 +1997,49 @@ func (m *Model) refilter() {
 	}
 }
 
-// buildTreeFiltered builds the normal, expandable workspace tree, fuzzy
-// filtered by the search box over workspace names.
+// buildTreeFiltered builds the workspace list. With no query, it shows the
+// normal expandable tree of workspaces (worktrees revealed via m.expanded).
+// With a query, it flattens to one row per workspace and per worktree —
+// same shape as the active view — and fuzzy filters over "repo" or
+// "repo/branch", so you can jump directly to a branch by name.
 func (m *Model) buildTreeFiltered() []listItem {
 	query := m.input.Value()
-	var base []scanner.Workspace
 
 	if query == "" {
-		base = m.all
-	} else {
-		names := make([]string, len(m.all))
-		for i, ws := range m.all {
-			names[i] = ws.Name
-		}
-		matches := fuzzy.Find(query, names)
-		base = make([]scanner.Workspace, 0, len(matches))
-		for _, match := range matches {
-			base = append(base, m.all[match.Index])
-		}
-	}
-
-	var final []listItem
-	for _, ws := range base {
-		parentIdx := len(final)
-		final = append(final, listItem{ws: ws, wtIdx: -1})
-		if ws.Type == scanner.TypeGitRepo && m.expanded[ws.Path] {
-			for j := range ws.Worktrees {
-				final = append(final, listItem{ws: ws, wtIdx: j, parentIdx: parentIdx})
+		var final []listItem
+		for _, ws := range m.all {
+			parentIdx := len(final)
+			final = append(final, listItem{ws: ws, wtIdx: -1})
+			if ws.Type == scanner.TypeGitRepo && m.expanded[ws.Path] {
+				for j := range ws.Worktrees {
+					final = append(final, listItem{ws: ws, wtIdx: j, parentIdx: parentIdx})
+				}
 			}
 		}
+		return final
 	}
-	return final
+
+	var items []listItem
+	var labels []string
+	for _, ws := range m.all {
+		items = append(items, listItem{ws: ws, wtIdx: -1, parentIdx: -1})
+		labels = append(labels, ws.Name)
+		for j, wt := range ws.Worktrees {
+			// A plain (non-bare) repo's main worktree shares ws.Path and is
+			// already covered by the workspace row above.
+			if wt.Path == ws.Path {
+				continue
+			}
+			items = append(items, listItem{ws: ws, wtIdx: j, parentIdx: -1})
+			labels = append(labels, ws.Name+"/"+wt.Branch)
+		}
+	}
+	matches := fuzzy.Find(query, labels)
+	filtered := make([]listItem, 0, len(matches))
+	for _, match := range matches {
+		filtered = append(filtered, items[match.Index])
+	}
+	return filtered
 }
 
 // buildActiveFiltered builds the flattened "active view" list: one row per
