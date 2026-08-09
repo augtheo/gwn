@@ -22,8 +22,10 @@ type errMsg error
 type openedMsg struct{}
 type sessionReadyMsg struct{ attachCmd *exec.Cmd }
 type worktreeCreatedMsg struct {
-	repoPath string
-	err      error
+	repoPath     string
+	worktreePath string
+	branch       string
+	err          error
 }
 type repoClonedMsg struct {
 	repoPath      string
@@ -357,7 +359,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.err = nil
-		return m, m.refreshWorkspace(msg.repoPath)
+		cmd := m.refreshWorkspace(msg.repoPath)
+		if msg.worktreePath != "" {
+			repoName := filepath.Base(msg.repoPath)
+			sessionName := tmux.WorktreeSessionName(m.cfg.SessionPrefix, repoName, msg.branch)
+			return m, tea.Batch(cmd, m.openPath(msg.worktreePath, sessionName, msg.branch))
+		}
+		return m, cmd
 
 	case repoClonedMsg:
 		if msg.err != nil {
@@ -1273,15 +1281,15 @@ func (m *Model) restoreFocusForMode() {
 
 func (m Model) createWorktree(repoPath, branch string) tea.Cmd {
 	return func() tea.Msg {
-		_, err := scanner.AddWorktree(repoPath, branch)
-		return worktreeCreatedMsg{repoPath: repoPath, err: err}
+		wtPath, err := scanner.AddWorktree(repoPath, branch)
+		return worktreeCreatedMsg{repoPath: repoPath, worktreePath: wtPath, branch: branch, err: err}
 	}
 }
 
 func (m Model) createWorktreeFrom(repoPath, branch string, base scanner.BranchInfo) tea.Cmd {
 	return func() tea.Msg {
-		_, err := scanner.AddWorktreeFrom(repoPath, branch, base.Name, base.Remote)
-		return worktreeCreatedMsg{repoPath: repoPath, err: err}
+		wtPath, err := scanner.AddWorktreeFrom(repoPath, branch, base.Name, base.Remote)
+		return worktreeCreatedMsg{repoPath: repoPath, worktreePath: wtPath, branch: branch, err: err}
 	}
 }
 
