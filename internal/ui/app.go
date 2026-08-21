@@ -872,13 +872,18 @@ func (m Model) renderItem(i int) string {
 		}
 		claude := m.renderClaudeHint(wt.HasSession, wt.ClaudeState)
 		usage := m.renderResourceUsage(wt.HasSession, wt.MemoryBytes, wt.CPUPercent)
+		trailing := lipgloss.Width(status) + lipgloss.Width(usage) + lipgloss.Width(dot) + lipgloss.Width(claude)
+		bodyWidth := m.width - 4 - trailing
+		if bodyWidth < lipgloss.Width(body) {
+			bodyWidth = lipgloss.Width(body)
+		}
 		switch {
 		case selected:
-			return styleWorktreeSelected.Render(body) + status + usage + dot + claude
+			return styleWorktreeSelected.Width(bodyWidth).Render(body) + status + usage + dot + claude
 		case inVisual:
-			return styleWorktreeVisual.Render(body) + status + usage + dot + claude
+			return styleWorktreeVisual.Width(bodyWidth).Render(body) + status + usage + dot + claude
 		}
-		return styleWorktreeItem.Render(body) + status + usage + dot + claude
+		return styleWorktreeItem.Width(bodyWidth).Render(body) + status + usage + dot + claude
 	}
 
 	icon := m.icon(ws)
@@ -910,21 +915,18 @@ func (m Model) renderItem(i int) string {
 	claude := m.renderClaudeHint(ws.HasSession, ws.ClaudeState)
 	usage := m.renderResourceUsage(ws.HasSession, ws.MemoryBytes, ws.CPUPercent)
 
+	trailing := lipgloss.Width(branch) + lipgloss.Width(usage) + lipgloss.Width(dot) + lipgloss.Width(claude)
+	bodyWidth := m.width - 2 - trailing
+	if bodyWidth < lipgloss.Width(body) {
+		bodyWidth = lipgloss.Width(body)
+	}
 	switch {
 	case selected:
-		bodyWidth := m.width - 2 - lipgloss.Width(branch) - lipgloss.Width(usage) - lipgloss.Width(dot) - lipgloss.Width(claude)
-		if bodyWidth < lipgloss.Width(body) {
-			bodyWidth = lipgloss.Width(body)
-		}
 		return styleSelected.Width(bodyWidth).Render(body) + branch + usage + dot + claude
 	case inVisual:
-		bodyWidth := m.width - 2 - lipgloss.Width(branch) - lipgloss.Width(usage) - lipgloss.Width(dot) - lipgloss.Width(claude)
-		if bodyWidth < lipgloss.Width(body) {
-			bodyWidth = lipgloss.Width(body)
-		}
 		return styleVisual.Width(bodyWidth).Render(body) + branch + usage + dot + claude
 	}
-	return styleNormal.Render(body) + branch + usage + dot + claude
+	return styleNormal.Width(bodyWidth).Render(body) + branch + usage + dot + claude
 }
 
 func (m Model) renderResourceUsage(hasSession bool, memoryBytes uint64, cpuPercent float64) string {
