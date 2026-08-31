@@ -24,7 +24,17 @@ type Config struct {
 	DiffCommand         string             `toml:"diff_command"`
 	BranchPrefixes      []BranchPrefixRule `toml:"branch_prefixes"`
 	AssistantRules      []AssistantRule    `toml:"assistant_rules"`
+	Agents              []Agent            `toml:"agents"`
 	Appearance          Appearance         `toml:"appearance"`
+}
+
+// Agent is a configured agent integration the active-view picker can launch
+// in a new tmux window. Name is both the display label in the picker and the
+// tmux window name gwn gives the launched window (bare, "-2"-suffixed on
+// collision), which is how those windows are later detected as agent rows.
+type Agent struct {
+	Name    string `toml:"name"`
+	Command string `toml:"command"`
 }
 
 // BranchPrefixRule auto-prefixes new branch names (in the Ctrl+T prompt) for
@@ -152,7 +162,11 @@ func defaults() *Config {
 		ReviewCommand:       "hunk diff --watch origin/main...HEAD",
 		ReviewImportCommand: "hunk-gh-import-review {pr} --format apply | hunk session comment apply --stdin --repo .",
 		DiffCommand:         "hunk diff --watch",
-		Appearance:          Appearance{Theme: "mocha"},
+		Agents: []Agent{
+			{Name: "claude", Command: "claude"},
+			{Name: "opencode", Command: "opencode"},
+		},
+		Appearance: Appearance{Theme: "mocha"},
 	}
 }
 

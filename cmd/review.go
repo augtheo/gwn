@@ -60,7 +60,7 @@ func runReview(cmd *cobra.Command, args []string) error {
 		diffCmd = cfg.DiffCommand
 	}
 
-	if err := tmux.OpenWorkspace(sessionName, worktreePath, cfg.Editor, cfg.Assistant, diffCmd); err != nil {
+	if err := tmux.OpenWorkspace(sessionName, worktreePath, diffCmd); err != nil {
 		return err
 	}
 

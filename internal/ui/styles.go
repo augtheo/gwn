@@ -86,6 +86,16 @@ var (
 	styleClaudeAttention = lipgloss.NewStyle().
 				Foreground(colRed)
 
+	// Agent row states, Herd vocabulary: idle=grey, working=green, blocked=red.
+	styleAgentIdle = lipgloss.NewStyle().
+			Foreground(colOverlay)
+
+	styleAgentWorking = lipgloss.NewStyle().
+				Foreground(colGreen)
+
+	styleAgentBlocked = lipgloss.NewStyle().
+				Foreground(colRed)
+
 	styleHints = lipgloss.NewStyle().
 			Foreground(colOverlay).
 			PaddingLeft(1)
@@ -119,6 +129,8 @@ const (
 	iconDirty    = "*"
 	iconMerged   = "✓"
 	iconPushed   = "↑"
+
+	iconAgent = "◇"
 
 	iconClaudeWaiting   = "◆"
 	iconClaudeAttention = "!"

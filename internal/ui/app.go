@@ -83,8 +83,9 @@ type worktreeStatusMsg struct {
 	status       scanner.WorktreeStatus
 }
 type resourceUsageMsg struct {
-	usage map[string]tmux.ResourceUsage
-	err   error
+	usage  map[string]tmux.ResourceUsage
+	agents map[string][]scanner.AgentWindow
+	err    error
 }
 
 type mode int
@@ -153,11 +154,20 @@ type Model struct {
 	prCursor   int
 	prLoading  bool
 	pruningPRs int
+
+	// agent picker (active view): choose a configured agent to spawn as a
+	// new tmux window in agentTargetSession's session at agentTargetDir.
+	pickingAgent       bool
+	agentTargetSession string
+	agentTargetDir     string
+	agentTaken         map[string]bool // window names already in the target session
+	agentCursor        int
 }
 
 type listItem struct {
 	ws        scanner.Workspace
 	wtIdx     int // -1 = the repo itself, >=0 = worktree index
+	agentIdx  int // -1 = not an agent row, >=0 = index into the row's Agents
 	parentIdx int // index in filtered of the parent repo (for worktrees)
 }
 
@@ -304,6 +314,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updatePickPRInsert(msg)
 		}
 
+		if m.pickingAgent {
+			return m.updatePickAgent(msg)
+		}
+
 		// Chords available regardless of mode.
 		switch msg.String() {
 		case "ctrl+c":
@@ -329,6 +343,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "ctrl+r":
 			return m, m.startPickPR()
+		case "ctrl+a":
+			if m.activeView {
+				return m, m.startPickAgent()
+			}
+			return m, nil
 		case "ctrl+p":
 			if m.mode == modeVisual {
 				return m, nil
@@ -460,10 +479,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil {
 			m.applyResourceUsage(msg.usage)
 		}
-		return m, resourceUsageTick()
+		wasRunning := m.anyAgentRunning()
+		m.applyAgents(msg.agents)
+		cmds := []tea.Cmd{resourceUsageTick()}
+		// Kick the spinner loop when a running agent first appears and no
+		// other loader is already driving it, so its spinner animates.
+		if !wasRunning && m.anyAgentRunning() &&
+			len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading && !m.importingReview {
+			cmds = append(cmds, spinnerTick())
+		}
+		return m, tea.Batch(cmds...)
 
 	case spinnerTickMsg:
-		if len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading && !m.importingReview {
+		if len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading && !m.importingReview && !m.anyAgentRunning() {
 			return m, nil
 		}
 		m.spinnerFrame++
@@ -760,6 +788,8 @@ func (m Model) View() string {
 		b.WriteString(m.renderBranchList() + "\n")
 	case m.pickingPR:
 		b.WriteString(m.renderPRList() + "\n")
+	case m.pickingAgent:
+		b.WriteString(m.renderAgentPicker() + "\n")
 	case m.activeView && len(m.filtered) == 0:
 		b.WriteString(styleHints.Render(" no active worktrees — tab: back to all workspaces") + "\n")
 	default:
@@ -783,17 +813,19 @@ func (m Model) View() string {
 		b.WriteString(m.renderDeleteConfirm())
 	case m.pickingPR:
 		b.WriteString(styleHints.Render("enter: checkout PR  esc: cancel"))
+	case m.pickingAgent:
+		b.WriteString(styleHints.Render("enter: launch agent  j/k: move  esc: cancel"))
 	case m.cfg.VimMode && m.mode == modeVisual:
 		b.WriteString(lipgloss.NewStyle().Foreground(colMauve).Bold(true).Render(" VISUAL ") +
 			styleHints.Render(" j/k gg/G ^d/^u: extend  d: delete selected  ^f: fetch selected  esc/V: cancel"))
 	case m.cfg.VimMode && m.mode == modeNormal:
 		b.WriteString(lipgloss.NewStyle().Foreground(colBlue).Bold(true).Render(" NORMAL ") +
-			styleHints.Render(" i//: search  j/k gg/G ^d/^u: move  enter/l: open  h: collapse  V: visual  dd: delete  tab: active view  ^t/^g/^f/^i/^x/^r/^p: worktree/clone/fetch/import/delete/review/prune  q: quit"))
+			styleHints.Render(" i//: search  j/k gg/G ^d/^u: move  enter/l: open  h: collapse  V: visual  dd: delete  tab: active view  ^a: launch agent  ^t/^g/^f/^i/^x/^r/^p: worktree/clone/fetch/import/delete/review/prune  q: quit"))
 	case m.cfg.VimMode:
 		b.WriteString(lipgloss.NewStyle().Foreground(colGreen).Bold(true).Render(" INSERT ") +
-			styleHints.Render(" esc: normal mode  enter: open  tab: active view  ↑↓: navigate  ^t/^g/^f/^i/^x/^r/^p: worktree/clone/fetch/import/delete/review/prune"))
+			styleHints.Render(" esc: normal mode  enter: open  tab: active view  ↑↓: navigate  ^a: launch agent  ^t/^g/^f/^i/^x/^r/^p: worktree/clone/fetch/import/delete/review/prune"))
 	default:
-		b.WriteString(styleHints.Render("enter: open  tab: active view  ctrl+t: new worktree  ctrl+g: clone repo  ctrl+f: fetch  ctrl+i: import review  ctrl+x: delete worktree  ctrl+r: review PRs  ctrl+p: prune merged  ↑↓: navigate  esc/ctrl+c: quit"))
+		b.WriteString(styleHints.Render("enter: open  tab: active view  ctrl+t: new worktree  ctrl+g: clone repo  ctrl+f: fetch  ctrl+i: import review  ctrl+x: delete worktree  ctrl+r: review PRs  ctrl+p: prune merged  ctrl+a: launch agent  ↑↓: navigate  esc/ctrl+c: quit"))
 	}
 
 	return b.String()
@@ -840,6 +872,27 @@ func (m Model) renderItem(i int) string {
 		inVisual = i >= lo && i <= hi
 	}
 	ws := item.ws
+
+	if item.agentIdx >= 0 {
+		agents := m.agentsFor(item)
+		if item.agentIdx >= len(agents) {
+			return ""
+		}
+		agent := agents[item.agentIdx]
+		body := "      " + m.agentIcon() + agent.Name
+		state := m.renderAgentState(agent.State)
+		bodyWidth := m.width - 4 - lipgloss.Width(state)
+		if bodyWidth < lipgloss.Width(body) {
+			bodyWidth = lipgloss.Width(body)
+		}
+		switch {
+		case selected:
+			return styleWorktreeSelected.Width(bodyWidth).Render(body) + state
+		case inVisual:
+			return styleWorktreeVisual.Width(bodyWidth).Render(body) + state
+		}
+		return styleWorktreeItem.Width(bodyWidth).Render(body) + state
+	}
 
 	if item.wtIdx >= 0 {
 		wt := ws.Worktrees[item.wtIdx]
@@ -952,6 +1005,23 @@ func humanizeBytes(bytes uint64) string {
 		}
 	}
 	return fmt.Sprintf("%dB", bytes)
+}
+
+// renderAgentState renders an agent window's state as a coloured word using
+// Herd's vocabulary: "working" (green, actively processing) with a spinner,
+// "idle" (grey, done — your turn), "blocked" (red, needs input). Returns ""
+// for an unknown state (no producer has written a status file yet).
+func (m Model) renderAgentState(state scanner.ClaudeState) string {
+	switch state {
+	case scanner.ClaudeStateRunning:
+		return styleAgentWorking.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " working")
+	case scanner.ClaudeStateWaiting:
+		return styleAgentIdle.Render(" idle")
+	case scanner.ClaudeStateAttention:
+		return styleAgentBlocked.Render(" blocked")
+	default:
+		return ""
+	}
 }
 
 // renderClaudeHint renders a small indicator of a workspace's Claude Code
@@ -1168,6 +1238,14 @@ func (m Model) worktreeIcon() string {
 		return "wt "
 	}
 	return iconWorktree + " "
+}
+
+// agentIcon returns the icon prefix for an agent window sub-row.
+func (m Model) agentIcon() string {
+	if !m.cfg.NerdFontIcons {
+		return "* "
+	}
+	return iconAgent + " "
 }
 
 // toggleActiveView flips between the full workspace tree and the flattened
@@ -1830,8 +1908,41 @@ func resourceUsageTick() tea.Cmd {
 func resourceUsageCmd() tea.Cmd {
 	return func() tea.Msg {
 		usage, err := tmux.SessionResourceUsage()
-		return resourceUsageMsg{usage: usage, err: err}
+		return resourceUsageMsg{usage: usage, err: err, agents: scanAgents()}
 	}
+}
+
+// scanAgents lists the agent windows (with current status) of every live
+// tmux session, keyed by session name. Called on the resource tick so the
+// active view's agent rows appear/disappear and update their idle/working/
+// blocked state while gwn is open, not just at startup. Mirrors the
+// non-fixed-window rule in cmd/root.go's agentWindows.
+func scanAgents() map[string][]scanner.AgentWindow {
+	sessions, err := tmux.ListSessions()
+	if err != nil {
+		return nil
+	}
+	out := make(map[string][]scanner.AgentWindow)
+	for _, session := range sessions {
+		windows, err := tmux.ListWindows(session)
+		if err != nil {
+			continue
+		}
+		var agents []scanner.AgentWindow
+		for _, w := range windows {
+			if w.Name == "diff" || w.Name == "shell" {
+				continue
+			}
+			agents = append(agents, scanner.AgentWindow{
+				Session: session,
+				Index:   w.Index,
+				Name:    w.Name,
+				State:   scanner.ReadAgentState(tmux.AgentKey(session, w.Name)),
+			})
+		}
+		out[session] = agents
+	}
+	return out
 }
 
 // startPruneMerged implements Ctrl+P: it collects every worktree that can
@@ -1978,6 +2089,46 @@ func (m *Model) applyResourceUsage(usage map[string]tmux.ResourceUsage) {
 	m.refilter()
 }
 
+// applyAgents refreshes each session's agent windows (and their status) from
+// a periodic tmux scan, so the active view's agent rows track reality while
+// gwn is open. A nil map (scan failed) leaves the existing rows untouched.
+func (m *Model) applyAgents(agents map[string][]scanner.AgentWindow) {
+	if agents == nil {
+		return
+	}
+	for i := range m.all {
+		if m.all[i].HasSession {
+			m.all[i].Agents = agents[m.all[i].TmuxSession]
+		}
+		for j := range m.all[i].Worktrees {
+			if m.all[i].Worktrees[j].HasSession {
+				m.all[i].Worktrees[j].Agents = agents[m.all[i].Worktrees[j].TmuxSession]
+			}
+		}
+	}
+	m.refilter()
+}
+
+// anyAgentRunning reports whether any live session has an agent window in
+// the "running" state, so the spinner loop keeps animating those rows.
+func (m Model) anyAgentRunning() bool {
+	for i := range m.all {
+		for _, a := range m.all[i].Agents {
+			if a.State == scanner.ClaudeStateRunning {
+				return true
+			}
+		}
+		for j := range m.all[i].Worktrees {
+			for _, a := range m.all[i].Worktrees[j].Agents {
+				if a.State == scanner.ClaudeStateRunning {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // selectWorkspace moves the cursor to the top-level entry for path, if present.
 func (m *Model) selectWorkspace(path string) {
 	for i, item := range m.filtered {
@@ -2011,10 +2162,10 @@ func (m *Model) buildTreeFiltered() []listItem {
 		var final []listItem
 		for _, ws := range m.all {
 			parentIdx := len(final)
-			final = append(final, listItem{ws: ws, wtIdx: -1})
+			final = append(final, listItem{ws: ws, wtIdx: -1, agentIdx: -1})
 			if ws.Type == scanner.TypeGitRepo && m.expanded[ws.Path] {
 				for j := range ws.Worktrees {
-					final = append(final, listItem{ws: ws, wtIdx: j, parentIdx: parentIdx})
+					final = append(final, listItem{ws: ws, wtIdx: j, agentIdx: -1, parentIdx: parentIdx})
 				}
 			}
 		}
@@ -2024,7 +2175,7 @@ func (m *Model) buildTreeFiltered() []listItem {
 	var items []listItem
 	var labels []string
 	for _, ws := range m.all {
-		items = append(items, listItem{ws: ws, wtIdx: -1, parentIdx: -1})
+		items = append(items, listItem{ws: ws, wtIdx: -1, agentIdx: -1, parentIdx: -1})
 		labels = append(labels, ws.Name)
 		for j, wt := range ws.Worktrees {
 			// A plain (non-bare) repo's main worktree shares ws.Path and is
@@ -2032,7 +2183,7 @@ func (m *Model) buildTreeFiltered() []listItem {
 			if wt.Path == ws.Path {
 				continue
 			}
-			items = append(items, listItem{ws: ws, wtIdx: j, parentIdx: -1})
+			items = append(items, listItem{ws: ws, wtIdx: j, agentIdx: -1, parentIdx: -1})
 			labels = append(labels, ws.Name+"/"+wt.Branch)
 		}
 	}
@@ -2047,15 +2198,22 @@ func (m *Model) buildTreeFiltered() []listItem {
 // buildActiveFiltered builds the flattened "active view" list: one row per
 // workspace or worktree that currently has a live tmux session, in the same
 // order as m.all (already MRU-sorted at scan time), fuzzy filtered by the
-// search box over "repo" or "repo/branch".
+// search box over "repo" or "repo/branch". Each surviving session row is
+// immediately followed by an indented, jumpable row for every agent tmux
+// window live in that session.
 func (m *Model) buildActiveFiltered() []listItem {
-	var items []listItem
-	var labels []string
+	type parent struct {
+		item  listItem
+		label string
+	}
+	var parents []parent
 
 	for _, ws := range m.all {
 		if ws.HasSession {
-			items = append(items, listItem{ws: ws, wtIdx: -1, parentIdx: -1})
-			labels = append(labels, ws.Name)
+			parents = append(parents, parent{
+				item:  listItem{ws: ws, wtIdx: -1, agentIdx: -1, parentIdx: -1},
+				label: ws.Name,
+			})
 		}
 		for j, wt := range ws.Worktrees {
 			// A plain (non-bare) repo's main worktree shares ws.Path and was
@@ -2063,22 +2221,52 @@ func (m *Model) buildActiveFiltered() []listItem {
 			if wt.Path == ws.Path || !wt.HasSession {
 				continue
 			}
-			items = append(items, listItem{ws: ws, wtIdx: j, parentIdx: -1})
-			labels = append(labels, ws.Name+"/"+wt.Branch)
+			parents = append(parents, parent{
+				item:  listItem{ws: ws, wtIdx: j, agentIdx: -1, parentIdx: -1},
+				label: ws.Name + "/" + wt.Branch,
+			})
 		}
 	}
 
+	// A query filters the session rows; each surviving session still shows
+	// all of its agent rows (agents aren't searched independently).
 	query := m.input.Value()
-	if query == "" {
-		return items
+	if query != "" {
+		labels := make([]string, len(parents))
+		for i, p := range parents {
+			labels[i] = p.label
+		}
+		matches := fuzzy.Find(query, labels)
+		kept := make([]parent, 0, len(matches))
+		for _, match := range matches {
+			kept = append(kept, parents[match.Index])
+		}
+		parents = kept
 	}
 
-	matches := fuzzy.Find(query, labels)
-	filtered := make([]listItem, 0, len(matches))
-	for _, match := range matches {
-		filtered = append(filtered, items[match.Index])
+	var final []listItem
+	for _, p := range parents {
+		parentIdx := len(final)
+		final = append(final, p.item)
+		for k := range m.agentsFor(p.item) {
+			final = append(final, listItem{
+				ws:        p.item.ws,
+				wtIdx:     p.item.wtIdx,
+				agentIdx:  k,
+				parentIdx: parentIdx,
+			})
+		}
 	}
-	return filtered
+	return final
+}
+
+// agentsFor returns the agent windows attached to the session behind item —
+// the worktree's Agents for a worktree row, otherwise the workspace's.
+func (m Model) agentsFor(item listItem) []scanner.AgentWindow {
+	if item.wtIdx >= 0 {
+		return item.ws.Worktrees[item.wtIdx].Agents
+	}
+	return item.ws.Agents
 }
 
 func (m *Model) visibleRange(height int) (int, int) {
@@ -2106,6 +2294,17 @@ func (m Model) openSelected() tea.Cmd {
 		return nil
 	}
 	item := m.filtered[m.cursor]
+
+	// An agent row jumps straight to that agent's tmux window rather than
+	// (re)opening a session.
+	if item.agentIdx >= 0 {
+		agents := m.agentsFor(item)
+		if item.agentIdx >= len(agents) {
+			return nil
+		}
+		return m.jumpToAgent(agents[item.agentIdx])
+	}
+
 	if item.wtIdx < 0 && item.ws.IsBare {
 		// The bare container itself has no working tree to open — only its
 		// worktrees (revealed by expanding) are checkoutable.
@@ -2141,11 +2340,10 @@ func (m Model) openPath(dir, sessionName, branch string) tea.Cmd {
 		diffCmd = m.cfg.DiffCommand
 	}
 
-	cfg := m.cfg
 	st := m.st
 
 	return func() tea.Msg {
-		attachCmd, err := tmux.PrepareOpen(sessionName, dir, cfg.Editor, cfg.AssistantFor(dir), diffCmd)
+		attachCmd, err := tmux.PrepareOpen(sessionName, dir, diffCmd)
 		if err != nil {
 			return errMsg(err)
 		}
@@ -2153,6 +2351,138 @@ func (m Model) openPath(dir, sessionName, branch string) tea.Cmd {
 		_ = st.Save()
 		return sessionReadyMsg{attachCmd: attachCmd}
 	}
+}
+
+// jumpToAgent brings the agent's tmux window to the foreground and exits gwn,
+// dropping the user into that specific agent (opencode/claude/...) window.
+func (m Model) jumpToAgent(agent scanner.AgentWindow) tea.Cmd {
+	return func() tea.Msg {
+		attachCmd, err := tmux.JumpToWindow(agent.Session, agent.Name)
+		if err != nil {
+			return errMsg(err)
+		}
+		return sessionReadyMsg{attachCmd: attachCmd}
+	}
+}
+
+// startPickAgent opens the agent picker for the selected active-view row,
+// targeting that row's live session. Returns nil for a row without a live
+// session (there'd be nowhere to spawn the window). An agent row targets its
+// parent session, so pressing the key on an agent works too.
+func (m *Model) startPickAgent() tea.Cmd {
+	if len(m.cfg.Agents) == 0 || m.cursor >= len(m.filtered) {
+		return nil
+	}
+	item := m.filtered[m.cursor]
+
+	var session, dir string
+	if item.wtIdx >= 0 {
+		wt := item.ws.Worktrees[item.wtIdx]
+		if !wt.HasSession {
+			return nil
+		}
+		session, dir = wt.TmuxSession, wt.Path
+	} else {
+		if !item.ws.HasSession {
+			return nil
+		}
+		session, dir = item.ws.TmuxSession, item.ws.Path
+	}
+
+	taken := make(map[string]bool)
+	for _, a := range m.agentsFor(item) {
+		taken[a.Name] = true
+	}
+	taken["diff"] = true
+	taken["shell"] = true
+
+	m.pickingAgent = true
+	m.agentTargetSession = session
+	m.agentTargetDir = dir
+	m.agentTaken = taken
+	m.agentCursor = 0
+	return nil
+}
+
+func (m *Model) cancelPickAgent() {
+	m.pickingAgent = false
+	m.agentTargetSession = ""
+	m.agentTargetDir = ""
+	m.agentTaken = nil
+	m.agentCursor = 0
+}
+
+func (m *Model) moveAgentCursor(delta int) {
+	if len(m.cfg.Agents) == 0 {
+		return
+	}
+	m.agentCursor += delta
+	if m.agentCursor < 0 {
+		m.agentCursor = 0
+	}
+	if m.agentCursor > len(m.cfg.Agents)-1 {
+		m.agentCursor = len(m.cfg.Agents) - 1
+	}
+}
+
+// updatePickAgent handles keys while the agent picker is open. Enter spawns
+// the highlighted agent as a new window in the target session and jumps to
+// it; j/k (and arrows) move; esc/q cancel.
+func (m Model) updatePickAgent(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "ctrl+c", "q":
+		m.cancelPickAgent()
+		return m, nil
+	case "enter", "l":
+		if m.agentCursor >= len(m.cfg.Agents) {
+			return m, nil
+		}
+		agent := m.cfg.Agents[m.agentCursor]
+		session := m.agentTargetSession
+		dir := m.agentTargetDir
+		windowName := tmux.AgentWindowName(agent.Name, m.agentTaken)
+		m.cancelPickAgent()
+		return m, m.spawnAgent(session, dir, windowName, agent.Command)
+	case "j", "down", "ctrl+n", "ctrl+j":
+		m.moveAgentCursor(1)
+		return m, nil
+	case "k", "up", "ctrl+p", "ctrl+k":
+		m.moveAgentCursor(-1)
+		return m, nil
+	}
+	return m, nil
+}
+
+// spawnAgent creates the agent window and jumps to it, exiting gwn. It does
+// not persist anything: the window now exists in tmux, so the next scan
+// discovers it as an agent row on its own.
+func (m Model) spawnAgent(session, dir, windowName, command string) tea.Cmd {
+	return func() tea.Msg {
+		if err := tmux.SpawnAgent(session, dir, windowName, command); err != nil {
+			return errMsg(err)
+		}
+		attachCmd, err := tmux.JumpToWindow(session, windowName)
+		if err != nil {
+			return errMsg(err)
+		}
+		return sessionReadyMsg{attachCmd: attachCmd}
+	}
+}
+
+// renderAgentPicker renders the agent picker in place of the workspace list.
+func (m Model) renderAgentPicker() string {
+	var b strings.Builder
+	b.WriteString(styleHints.Render(" launch agent in "+m.agentTargetSession) + "\n")
+	for i, agent := range m.cfg.Agents {
+		body := " " + agent.Name
+		cmd := styleBranch.Render(" " + agent.Command)
+		if i == m.agentCursor {
+			b.WriteString(styleSelected.Render(body) + cmd + "\n")
+		} else {
+			b.WriteString(styleNormal.Render(body) + cmd + "\n")
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 // startPickPR opens the Ctrl+R PR picker for the selected bare-repo row,

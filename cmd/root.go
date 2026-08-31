@@ -51,7 +51,7 @@ func runTUI(cmd *cobra.Command, args []string) error {
 	if cfg.AutoAttachSingle && len(workspaces) == 1 {
 		ws := workspaces[0]
 		session := tmux.SessionName(cfg.SessionPrefix, ws.Path)
-		return tmux.OpenWorkspace(session, ws.Path, cfg.Editor, cfg.AssistantFor(ws.Path), cfg.DiffCommand)
+		return tmux.OpenWorkspace(session, ws.Path, cfg.DiffCommand)
 	}
 
 	model := ui.New(cfg, st, workspaces)
@@ -100,6 +100,7 @@ func reconcile(workspaces []scanner.Workspace, st *state.State) {
 			workspaces[i].TmuxSession = ws.TmuxSession
 			workspaces[i].MemoryBytes = resources[ws.TmuxSession].MemoryBytes
 			workspaces[i].CPUPercent = resources[ws.TmuxSession].CPUPercent
+			workspaces[i].Agents = agentWindows(ws.TmuxSession)
 		}
 		for j := range workspaces[i].Worktrees {
 			wt := workspaces[i].Worktrees[j]
@@ -110,10 +111,39 @@ func reconcile(workspaces []scanner.Workspace, st *state.State) {
 					workspaces[i].Worktrees[j].TmuxSession = stWs.TmuxSession
 					workspaces[i].Worktrees[j].MemoryBytes = resources[stWs.TmuxSession].MemoryBytes
 					workspaces[i].Worktrees[j].CPUPercent = resources[stWs.TmuxSession].CPUPercent
+					workspaces[i].Worktrees[j].Agents = agentWindows(stWs.TmuxSession)
 				}
 			}
 		}
 	}
+}
+
+// fixedWindows are the non-agent windows gwn creates for every session
+// (see tmux.PrepareOpen). Every other window is an agent window gwn spawned
+// via the agent picker, so agentWindows treats "not fixed" as "is an agent".
+var fixedWindows = map[string]bool{"diff": true, "shell": true}
+
+// agentWindows lists the agent tmux windows currently live in session: every
+// window that isn't one of the fixed diff/shell windows. Returns nil if the
+// session has none (or tmux can't be queried).
+func agentWindows(session string) []scanner.AgentWindow {
+	windows, err := tmux.ListWindows(session)
+	if err != nil {
+		return nil
+	}
+	var agents []scanner.AgentWindow
+	for _, w := range windows {
+		if fixedWindows[w.Name] {
+			continue
+		}
+		agents = append(agents, scanner.AgentWindow{
+			Session: session,
+			Index:   w.Index,
+			Name:    w.Name,
+			State:   scanner.ReadAgentState(tmux.AgentKey(session, w.Name)),
+		})
+	}
+	return agents
 }
 
 // moveCurrentFirst reorders workspaces so the one gwn was launched from (e.g.

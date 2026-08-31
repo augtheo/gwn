@@ -39,6 +39,10 @@ type Workspace struct {
 	// ClaudeState is the last known turn state of a Claude Code session
 	// running at Path, reported via hooks. Only meaningful when HasSession.
 	ClaudeState ClaudeState
+	// Agents are the agent tmux windows currently live in this workspace's
+	// session (empty unless HasSession). Populated at reconcile time from
+	// tmux, not persisted.
+	Agents []AgentWindow
 }
 
 type WorktreeInfo struct {
@@ -64,6 +68,22 @@ type WorktreeInfo struct {
 	// ClaudeState is the last known turn state of a Claude Code session
 	// running at Path, reported via hooks. Only meaningful when HasSession.
 	ClaudeState ClaudeState
+	// Agents are the agent tmux windows currently live in this worktree's
+	// session (empty unless HasSession). Populated at reconcile time from
+	// tmux, not persisted.
+	Agents []AgentWindow
+}
+
+// AgentWindow is one agent tmux window live in a workspace's session — a
+// window gwn spawned via the agent picker. Index is its tmux window index
+// (the jump target); Name is its window name (the display label and jump
+// key). State is the agent's turn state (idle/done/blocked), left empty
+// until a per-window status producer exists.
+type AgentWindow struct {
+	Session string
+	Index   int
+	Name    string
+	State   ClaudeState
 }
 
 type BranchInfo struct {
@@ -87,12 +107,48 @@ const (
 // claudeStatusDir mirrors the XDG data dir resolution in internal/state, and
 // must match the directory the "gwn-claude-status" hook script writes to.
 func claudeStatusDir() string {
+	return filepath.Join(gwnDataDir(), "claude-status")
+}
+
+// agentStatusDir is where integrations (e.g. the opencode plugin) write
+// per-agent-window status files. Each file is named <GWN_AGENT_KEY>.json,
+// where the key is tmux.AgentKey(session, window) — the same key gwn injects
+// into an agent window's environment when it spawns it.
+func agentStatusDir() string {
+	return filepath.Join(gwnDataDir(), "agent-status")
+}
+
+func gwnDataDir() string {
 	dataHome := os.Getenv("XDG_DATA_HOME")
 	if dataHome == "" {
 		home, _ := os.UserHomeDir()
 		dataHome = filepath.Join(home, ".local", "share")
 	}
-	return filepath.Join(dataHome, "gwn", "claude-status")
+	return filepath.Join(dataHome, "gwn")
+}
+
+// ReadAgentState reads the status an integration last wrote for the agent
+// window identified by key (tmux.AgentKey(session, window)). Absent,
+// unreadable, or unrecognized files all mean "no known state" — the
+// integration may not be installed, or the agent may never have run.
+func ReadAgentState(key string) ClaudeState {
+	file := filepath.Join(agentStatusDir(), key+".json")
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return ClaudeStateNone
+	}
+	var v struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return ClaudeStateNone
+	}
+	switch ClaudeState(v.State) {
+	case ClaudeStateRunning, ClaudeStateWaiting, ClaudeStateAttention:
+		return ClaudeState(v.State)
+	default:
+		return ClaudeStateNone
+	}
 }
 
 // readClaudeState reads the status file a Claude Code hook last wrote for

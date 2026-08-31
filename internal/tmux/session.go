@@ -11,32 +11,6 @@ import (
 
 var nonAlnum = regexp.MustCompile(`[^a-zA-Z0-9]`)
 
-// hasClaudeHistory reports whether Claude Code has a recorded conversation
-// for dir, by checking for its project transcript directory under
-// ~/.claude/projects. Claude names that directory by replacing every
-// non-alphanumeric character in the absolute path with '-'.
-func hasClaudeHistory(dir string) bool {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return false
-	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		abs = dir
-	}
-	name := nonAlnum.ReplaceAllString(abs, "-")
-	entries, err := os.ReadDir(filepath.Join(home, ".claude", "projects", name))
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
-			return true
-		}
-	}
-	return false
-}
-
 // SessionName derives a tmux session name from a directory path.
 func SessionName(prefix, path string) string {
 	return sanitize(prefix, filepath.Base(path))
@@ -59,36 +33,12 @@ func sanitize(prefix, s string) string {
 	return name
 }
 
-// assistantCmd adjusts the configured assistant command for the "agent"
-// window. For Claude Code, it appends -c ("continue the most recent
-// conversation in the current directory") so that a freshly created tmux
-// session — e.g. after a reboot killed the tmux server and gwn recreates the
-// session from scratch — resumes that worktree's last conversation instead
-// of starting blank. Claude errors out with "No conversation found to
-// continue" if -c is passed with no prior history, so it's only appended
-// when dir already has a recorded conversation.
-func assistantCmd(assistant, dir string) string {
-	fields := strings.Fields(assistant)
-	if len(fields) == 0 || fields[0] != "claude" {
-		return assistant
-	}
-	for _, f := range fields[1:] {
-		if f == "-c" || f == "--continue" || f == "-r" || f == "--resume" {
-			return assistant
-		}
-	}
-	if !hasClaudeHistory(dir) {
-		return assistant
-	}
-	return assistant + " -c"
-}
-
 // OpenWorkspace sets up (or reattaches) a tmux session and blocks until the
 // attached client detaches. Only safe to call when nothing else is reading
 // os.Stdin — for callers running inside a bubbletea Program, use PrepareOpen
 // instead and run the returned command via tea.ExecProcess.
-func OpenWorkspace(session, dir, editor, assistant, diffCmd string) error {
-	cmd, err := PrepareOpen(session, dir, editor, assistant, diffCmd)
+func OpenWorkspace(session, dir, diffCmd string) error {
+	cmd, err := PrepareOpen(session, dir, diffCmd)
 	if err != nil {
 		return err
 	}
@@ -106,15 +56,16 @@ func OpenWorkspace(session, dir, editor, assistant, diffCmd string) error {
 // terminal. It returns a nil command when no attach is needed, i.e. the
 // target session was already reached via switch-client from inside tmux.
 //
-// diffCmd is the command run in the "diff" window — cfg.ReviewCommand for a
-// PR worktree, cfg.DiffCommand otherwise.
+// A freshly created session gets exactly two windows: "diff" (window 1,
+// running diffCmd — cfg.ReviewCommand for a PR worktree, cfg.DiffCommand
+// otherwise) and "shell" (window 2, left at an interactive shell, and
+// selected on open). Agents are no longer auto-launched here; they're
+// spawned on demand as their own windows via SpawnAgent.
 //
 // Setup here never touches stdio, so it's safe to call while another process
 // (like a bubbletea Program) is reading os.Stdin. Only the returned attach
 // command needs exclusive access to the terminal.
-func PrepareOpen(session, dir, editor, assistant, diffCmd string) (*exec.Cmd, error) {
-	assistant = assistantCmd(assistant, dir)
-
+func PrepareOpen(session, dir, diffCmd string) (*exec.Cmd, error) {
 	if HasSession(session) {
 		if InsideTmux() {
 			return nil, SwitchClient(session)
@@ -126,32 +77,13 @@ func PrepareOpen(session, dir, editor, assistant, diffCmd string) (*exec.Cmd, er
 		return nil, fmt.Errorf("new-session: %w", err)
 	}
 	// Rename by targeting the session (not session:index) — works regardless of base-index.
-	if err := RenameCurrentWindow(session, "lazygit"); err != nil {
-		return nil, err
-	}
-	// lazygit doesn't set the terminal title, but disable automatic-rename
-	// anyway so tmux never overwrites the "lazygit" window name.
-	if err := DisableAutomaticRename(session, "lazygit"); err != nil {
-		return nil, err
-	}
-	if err := NewWindow(session, "editor", dir); err != nil {
-		return nil, err
-	}
-	if err := NewWindow(session, "agent", dir); err != nil {
-		return nil, err
-	}
-	// Claude Code sets the terminal title to a chat summary; without this,
-	// tmux's automatic-rename would overwrite the "agent" window name with it.
-	if err := DisableAutomaticRename(session, "agent"); err != nil {
-		return nil, err
-	}
-	if err := NewWindow(session, "diff", dir); err != nil {
+	if err := RenameCurrentWindow(session, "diff"); err != nil {
 		return nil, err
 	}
 	if err := NewWindow(session, "shell", dir); err != nil {
 		return nil, err
 	}
-	if err := SelectWindow(session, "lazygit"); err != nil {
+	if err := SelectWindow(session, "shell"); err != nil {
 		return nil, err
 	}
 
@@ -161,31 +93,61 @@ func PrepareOpen(session, dir, editor, assistant, diffCmd string) (*exec.Cmd, er
 		if err := SwitchClient(session); err != nil {
 			return nil, err
 		}
-		if err := SendKeysToWindow(session, "lazygit", "lazygit"); err != nil {
-			return nil, err
-		}
-		if err := SendKeysToWindow(session, "editor", editor); err != nil {
-			return nil, err
-		}
-		if err := SendKeysToWindow(session, "agent", assistant); err != nil {
-			return nil, err
-		}
 		return nil, SendKeysToWindow(session, "diff", diffCmd)
 	}
 
 	// Outside tmux: send keys before attaching (attach blocks; programs will
 	// receive SIGWINCH and redraw once the terminal resizes on attach).
-	if err := SendKeysToWindow(session, "lazygit", "lazygit"); err != nil {
-		return nil, err
-	}
-	if err := SendKeysToWindow(session, "editor", editor); err != nil {
-		return nil, err
-	}
-	if err := SendKeysToWindow(session, "agent", assistant); err != nil {
-		return nil, err
-	}
 	if err := SendKeysToWindow(session, "diff", diffCmd); err != nil {
 		return nil, err
 	}
 	return AttachSessionCmd(session), nil
+}
+
+// AgentWindowName picks the tmux window name for a new agent window: the
+// bare agent name, or "<name>-N" if a window by that name (or an earlier
+// numbered sibling) already exists in the session — so launching a second
+// opencode gives "opencode-2", a third "opencode-3", and so on. taken is the
+// set of window names already present (from ListWindows).
+func AgentWindowName(base string, taken map[string]bool) string {
+	if !taken[base] {
+		return base
+	}
+	for n := 2; ; n++ {
+		candidate := fmt.Sprintf("%s-%d", base, n)
+		if !taken[candidate] {
+			return candidate
+		}
+	}
+}
+
+// SpawnAgent creates a new window named windowName in session, running
+// command in dir, and selects it. It leaves automatic-rename off so a
+// program that sets the terminal title (e.g. Claude Code's chat summary)
+// can't overwrite the name gwn relies on to detect the window as an agent.
+//
+// The window's environment gets GWN_AGENT_KEY=AgentKey(session,windowName),
+// which an integration (e.g. the opencode plugin) reads to write per-window
+// status files gwn can later match back to this exact agent row.
+func SpawnAgent(session, dir, windowName, command string) error {
+	key := "GWN_AGENT_KEY=" + AgentKey(session, windowName)
+	if err := NewWindow(session, windowName, dir, key); err != nil {
+		return fmt.Errorf("new-window: %w", err)
+	}
+	if err := DisableAutomaticRename(session, windowName); err != nil {
+		return err
+	}
+	if err := SendKeysToWindow(session, windowName, command); err != nil {
+		return err
+	}
+	return SelectWindow(session, windowName)
+}
+
+// AgentKey is the stable identifier for an agent window, shared between the
+// gwn spawner (which injects it as GWN_AGENT_KEY) and the status reader
+// (which builds the same key from a scanned window). Session and window
+// names are already sanitized to [a-zA-Z0-9-], so "__" can't collide with
+// characters inside either part.
+func AgentKey(session, window string) string {
+	return session + "__" + window
 }

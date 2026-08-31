@@ -31,8 +31,14 @@ func RenameCurrentWindow(session, newName string) error {
 }
 
 // NewWindow creates a new named window in the session, appended at the end.
-func NewWindow(session, name, dir string) error {
-	return exec.Command("tmux", "new-window", "-t", session, "-n", name, "-c", dir).Run()
+// Each entry in env (as "KEY=VALUE") is set in the new window's environment
+// via tmux's -e flag, so processes launched in it (e.g. an agent) inherit it.
+func NewWindow(session, name, dir string, env ...string) error {
+	args := []string{"new-window", "-t", session, "-n", name, "-c", dir}
+	for _, e := range env {
+		args = append(args, "-e", e)
+	}
+	return exec.Command("tmux", args...).Run()
 }
 
 // DisableAutomaticRename turns off tmux's automatic-rename for a window, so
@@ -61,6 +67,60 @@ func SwitchClient(session string) error {
 
 func KillSession(name string) error {
 	return exec.Command("tmux", "kill-session", "-t", name).Run()
+}
+
+// Window is one tmux window in a session, as reported by ListWindows.
+type Window struct {
+	Index  int
+	Name   string
+	Active bool
+}
+
+// ListWindows returns the windows of a session in index order. Returns an
+// error if the session no longer exists.
+func ListWindows(session string) ([]Window, error) {
+	out, err := exec.Command("tmux", "list-windows", "-t", session,
+		"-F", "#{window_index}\t#{window_name}\t#{window_active}").Output()
+	if err != nil {
+		return nil, err
+	}
+	var windows []Window
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil {
+			continue
+		}
+		windows = append(windows, Window{
+			Index:  idx,
+			Name:   parts[1],
+			Active: strings.TrimSpace(parts[2]) == "1",
+		})
+	}
+	return windows, nil
+}
+
+// JumpToWindow brings the given window of a session to the foreground: it
+// switches the client to the session and selects the window by name when
+// already inside tmux, or returns an attach command targeting the session
+// (after selecting the window) for the caller to run against the terminal.
+func JumpToWindow(session, window string) (*exec.Cmd, error) {
+	if InsideTmux() {
+		if err := SwitchClient(session); err != nil {
+			return nil, err
+		}
+		return nil, SelectWindow(session, window)
+	}
+	if err := SelectWindow(session, window); err != nil {
+		return nil, err
+	}
+	return AttachSessionCmd(session), nil
 }
 
 func AttachSession(session string) error {
