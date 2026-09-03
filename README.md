@@ -242,6 +242,22 @@ Session names are derived from the directory name (or `reponame-branchname` for 
 
 State (session names, last-accessed times) is persisted at `~/.local/share/gwn/state.json` (respects `$XDG_DATA_HOME`).
 
+## Agent status integration
+
+Agents launched from a session (via the `Ctrl+A` picker over the configured `[[agents]]`) each run in their own tmux window and show up as indented, jumpable sub-rows under the session in the active view. Those rows can display a live status glyph — **working**, **idle** (done, your turn), or **blocked** (waiting on a permission prompt or errored) — but only if the agent reports its state back to gwn.
+
+gwn never guesses that state; it reads it from a status file the agent writes. For [opencode](https://opencode.ai), a bundled plugin produces those files. Install it once:
+
+```bash
+gwn integration install opencode
+```
+
+This writes `gwn-agent-state.js` into your opencode plugins directory (`~/.config/opencode/plugins/`, respecting `$XDG_CONFIG_HOME`). It's overwritten on every install, so re-running it is how you upgrade. From then on, any opencode agent gwn launches reports its lifecycle state.
+
+How it works: when gwn spawns an agent window it injects `GWN_AGENT_KEY=<session>__<window>` into that window's environment. The plugin reads that key and writes the agent's current state to `~/.local/share/gwn/agent-status/<key>.json` (respecting `$XDG_DATA_HOME`); gwn reads the same file back on its 5s refresh tick. Because the key includes the window name, multiple agents in the same worktree each report independently. If `GWN_AGENT_KEY` is unset — i.e. opencode wasn't launched by gwn — the plugin does nothing, so it's harmless to have installed globally.
+
+Only opencode ships a producer today. Agents launched with other commands still render and jump as sub-rows, but show no status glyph until a plugin for them exists.
+
 ## Scripting
 
 To open a specific workspace without the TUI (useful in shell scripts or other tmux bindings):
