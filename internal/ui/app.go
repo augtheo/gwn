@@ -915,40 +915,19 @@ func (m Model) renderItem(i int) string {
 		// Plain text body first, coloured parts appended outside the style render
 		// to avoid ANSI codes inside a Width-constrained Render call.
 		body := "   " + m.worktreeIcon() + label
-		status := ""
-		if wt.Dirty {
-			status += styleDirty.Render(" " + iconDirty)
-		}
-		if wt.MergedLocal {
-			status += styleMerged.Render(" " + iconMerged)
-		}
-		if wt.PushedRemote {
-			status += stylePushed.Render(" " + iconPushed)
-		}
-		if !wt.LastCommit.IsZero() {
-			status += styleLastCommit.Render(" " + humanizeSince(wt.LastCommit))
-		}
-		dot := styleSessionNone.Render(" " + iconDot)
-		if wt.HasSession {
-			dot = styleSessionActive.Render(" " + iconDot)
-		}
-		if m.importingReview && selected {
-			dot = styleSpinner.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
-		}
-		claude := m.renderClaudeHint(wt.HasSession, wt.ClaudeState)
-		usage := m.renderResourceUsage(wt.HasSession, wt.MemoryBytes, wt.CPUPercent)
-		trailing := lipgloss.Width(status) + lipgloss.Width(usage) + lipgloss.Width(dot) + lipgloss.Width(claude)
-		bodyWidth := m.width - 4 - trailing
+		trailingBlock := m.renderStatusBlock(wt.Dirty, wt.MergedLocal, wt.PushedRemote, wt.LastCommit,
+			wt.HasSession, wt.MemoryBytes, wt.CPUPercent, wt.ClaudeState, m.importingReview && selected)
+		bodyWidth := m.width - 4 - lipgloss.Width(trailingBlock)
 		if bodyWidth < lipgloss.Width(body) {
 			bodyWidth = lipgloss.Width(body)
 		}
 		switch {
 		case selected:
-			return styleWorktreeSelected.Width(bodyWidth).Render(body) + status + usage + dot + claude
+			return styleWorktreeSelected.Width(bodyWidth).Render(body) + trailingBlock
 		case inVisual:
-			return styleWorktreeVisual.Width(bodyWidth).Render(body) + status + usage + dot + claude
+			return styleWorktreeVisual.Width(bodyWidth).Render(body) + trailingBlock
 		}
-		return styleWorktreeItem.Width(bodyWidth).Render(body) + status + usage + dot + claude
+		return styleWorktreeItem.Width(bodyWidth).Render(body) + trailingBlock
 	}
 
 	icon := m.icon(ws)
@@ -970,28 +949,101 @@ func (m Model) renderItem(i int) string {
 	if ws.Branch != "" {
 		branch = styleBranch.Render(" " + ws.Branch)
 	}
-	dot := styleSessionNone.Render(" " + iconDot)
-	if ws.HasSession {
-		dot = styleSessionActive.Render(" " + iconDot)
+	// A plain repo's Worktrees always includes its own directory as one
+	// entry (see detectWorkspace), so the same dirty/merged/pushed/age
+	// status a linked worktree row shows is available here too — a bare
+	// container has no working tree of its own and never matches.
+	dirty, mergedLocal, pushedRemote, lastCommit := false, false, false, time.Time{}
+	if self, ok := selfWorktree(ws); ok {
+		dirty, mergedLocal, pushedRemote, lastCommit = self.Dirty, self.MergedLocal, self.PushedRemote, self.LastCommit
 	}
-	if m.fetchingPaths[ws.Path] {
-		dot = styleSpinner.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
-	}
-	claude := m.renderClaudeHint(ws.HasSession, ws.ClaudeState)
-	usage := m.renderResourceUsage(ws.HasSession, ws.MemoryBytes, ws.CPUPercent)
+	trailingBlock := m.renderStatusBlock(dirty, mergedLocal, pushedRemote, lastCommit,
+		ws.HasSession, ws.MemoryBytes, ws.CPUPercent, ws.ClaudeState, m.fetchingPaths[ws.Path])
 
-	trailing := lipgloss.Width(branch) + lipgloss.Width(usage) + lipgloss.Width(dot) + lipgloss.Width(claude)
+	trailing := lipgloss.Width(branch) + lipgloss.Width(trailingBlock)
 	bodyWidth := m.width - 2 - trailing
 	if bodyWidth < lipgloss.Width(body) {
 		bodyWidth = lipgloss.Width(body)
 	}
 	switch {
 	case selected:
-		return styleSelected.Width(bodyWidth).Render(body) + branch + usage + dot + claude
+		return styleSelected.Width(bodyWidth).Render(body) + branch + trailingBlock
 	case inVisual:
-		return styleVisual.Width(bodyWidth).Render(body) + branch + usage + dot + claude
+		return styleVisual.Width(bodyWidth).Render(body) + branch + trailingBlock
 	}
-	return styleNormal.Width(bodyWidth).Render(body) + branch + usage + dot + claude
+	return styleNormal.Width(bodyWidth).Render(body) + branch + trailingBlock
+}
+
+// selfWorktree returns the WorktreeInfo for ws's own directory — the
+// implicit main worktree of a plain repo, which shares ws.Path — so the
+// top-level row can show the same dirty/merged/pushed/age status a linked
+// worktree row would. A bare-layout repo has no working tree of its own
+// (only its Worktrees do), so it never matches.
+func selfWorktree(ws scanner.Workspace) (scanner.WorktreeInfo, bool) {
+	if ws.IsBare {
+		return scanner.WorktreeInfo{}, false
+	}
+	for _, wt := range ws.Worktrees {
+		if wt.Path == ws.Path {
+			return wt, true
+		}
+	}
+	return scanner.WorktreeInfo{}, false
+}
+
+// Column widths for the fixed-width status block shared by workspace and
+// worktree rows: the dirty/merged/pushed badges, commit age, resource
+// usage, session dot, and Claude hint each reserve the same number of
+// cells on every row, present or not, so they land in the same column
+// down the list instead of shifting around based on which fields a given
+// row happens to have (contrast the ragged alignment you get without this,
+// e.g. "1.8G 12%" vs "929M 13%" starting at different offsets).
+const (
+	colDirty  = 2
+	colMerged = 2
+	colPushed = 2
+	colAge    = 10
+	colUsage  = 10
+	colDot    = 2
+	colClaude = 2
+)
+
+// renderStatusBlock renders the fixed-width badge/age/usage/session/claude
+// block shared by workspace rows and worktree rows (see column widths
+// above). spinning overrides the session dot with a busy spinner frame,
+// e.g. while a fetch or review import is running against this row.
+func (m Model) renderStatusBlock(dirty, mergedLocal, pushedRemote bool, lastCommit time.Time,
+	hasSession bool, memoryBytes uint64, cpuPercent float64, claudeState scanner.ClaudeState, spinning bool) string {
+	dirtyCol := ""
+	if dirty {
+		dirtyCol = styleDirty.Render(" " + iconDirty)
+	}
+	mergedCol := ""
+	if mergedLocal {
+		mergedCol = styleMerged.Render(" " + iconMerged)
+	}
+	pushedCol := ""
+	if pushedRemote {
+		pushedCol = stylePushed.Render(" " + iconPushed)
+	}
+	ageCol := ""
+	if !lastCommit.IsZero() {
+		ageCol = styleLastCommit.Render(" " + humanizeSince(lastCommit))
+	}
+	dotCol := styleSessionNone.Render(" " + iconDot)
+	if hasSession {
+		dotCol = styleSessionActive.Render(" " + iconDot)
+	}
+	if spinning {
+		dotCol = styleSpinner.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
+	}
+	return padLeft(dirtyCol, colDirty) +
+		padLeft(mergedCol, colMerged) +
+		padLeft(pushedCol, colPushed) +
+		padLeft(ageCol, colAge) +
+		padLeft(m.renderResourceUsage(hasSession, memoryBytes, cpuPercent), colUsage) +
+		padLeft(dotCol, colDot) +
+		padLeft(m.renderClaudeHint(hasSession, claudeState), colClaude)
 }
 
 func (m Model) renderResourceUsage(hasSession bool, memoryBytes uint64, cpuPercent float64) string {
