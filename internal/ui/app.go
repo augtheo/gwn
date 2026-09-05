@@ -879,19 +879,31 @@ func (m Model) renderItem(i int) string {
 			return ""
 		}
 		agent := agents[item.agentIdx]
-		body := "      " + m.agentIcon() + agent.Name
+		// The row's main element is the agent's own title (the task it set
+		// via its terminal title, e.g. opencode's task string). The window
+		// name — the tool identity, e.g. "opencode-2" — and the turn state
+		// sit in fixed-width columns on the right, so their position never
+		// shifts as the state text appears/disappears. Coloured parts stay
+		// outside the styled body so ANSI codes can't skew width math.
+		nameCol, stateCol := 12, 10
 		state := m.renderAgentState(agent.State)
-		bodyWidth := m.width - 4 - lipgloss.Width(state)
+		body := "      " + m.agentIcon() + agentTitle(agent, m.width-4-lipgloss.Width("      "+m.agentIcon())-nameCol-stateCol)
+		// Leave the name and state columns outside the styled body; the style's
+		// Width pads the title out so all rows end at the same right edge.
+		bodyWidth := m.width - 4 - nameCol - stateCol
 		if bodyWidth < lipgloss.Width(body) {
 			bodyWidth = lipgloss.Width(body)
 		}
+		// Right-align the name into its column, then the state into its own.
+		label := styleAgentName.Render(padLeft(" "+agent.Name, nameCol))
+		state = padLeft(state, stateCol)
 		switch {
 		case selected:
-			return styleWorktreeSelected.Width(bodyWidth).Render(body) + state
+			return styleWorktreeSelected.Width(bodyWidth).Render(body) + label + state
 		case inVisual:
-			return styleWorktreeVisual.Width(bodyWidth).Render(body) + state
+			return styleWorktreeVisual.Width(bodyWidth).Render(body) + label + state
 		}
-		return styleWorktreeItem.Width(bodyWidth).Render(body) + state
+		return styleWorktreeItem.Width(bodyWidth).Render(body) + label + state
 	}
 
 	if item.wtIdx >= 0 {
@@ -1022,6 +1034,42 @@ func (m Model) renderAgentState(state scanner.ClaudeState) string {
 	default:
 		return ""
 	}
+}
+
+// agentTitle returns the text to display as an agent row's main element: the
+// title the agent gave its window (opencode writes "OC | <task>"; the "OC |"
+// prefix is stripped), truncated to fit max cells, with the window name as a
+// fallback when the title is uninformative (bare "OC"/"OpenCode", empty, or
+// just the name itself).
+func agentTitle(agent scanner.AgentWindow, max int) string {
+	title := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(agent.Title), "OC |"))
+	if title == "" || strings.EqualFold(title, agent.Name) ||
+		strings.EqualFold(title, "opencode") || strings.EqualFold(title, "OC") {
+		return agent.Name
+	}
+	return truncateString(title, max)
+}
+
+// truncateString shortens s to at most max runes, appending "…" when cut.
+func truncateString(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	if max <= 1 {
+		return "…"
+	}
+	return string(runes[:max-1]) + "…"
+}
+
+// padLeft left-pads s with spaces to at least width cells. If s already fits
+// (or exceeds) width, it's returned unchanged.
+func padLeft(s string, width int) string {
+	pad := width - lipgloss.Width(s)
+	if pad <= 0 {
+		return s
+	}
+	return strings.Repeat(" ", pad) + s
 }
 
 // renderClaudeHint renders a small indicator of a workspace's Claude Code
@@ -1937,6 +1985,7 @@ func scanAgents() map[string][]scanner.AgentWindow {
 				Session: session,
 				Index:   w.Index,
 				Name:    w.Name,
+				Title:   w.Title,
 				State:   scanner.ReadAgentState(tmux.AgentKey(session, w.Name)),
 			})
 		}

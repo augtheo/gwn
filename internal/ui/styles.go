@@ -96,6 +96,11 @@ var (
 	styleAgentBlocked = lipgloss.NewStyle().
 				Foreground(colRed)
 
+	// Agent window name, shown right-aligned after the main element (the
+	// agent-provided title) as an accented label naming the tool.
+	styleAgentName = lipgloss.NewStyle().
+			Foreground(colMauve)
+
 	styleHints = lipgloss.NewStyle().
 			Foreground(colOverlay).
 			PaddingLeft(1)

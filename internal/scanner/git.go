@@ -77,12 +77,15 @@ type WorktreeInfo struct {
 // AgentWindow is one agent tmux window live in a workspace's session — a
 // window gwn spawned via the agent picker. Index is its tmux window index
 // (the jump target); Name is its window name (the display label and jump
-// key). State is the agent's turn state (idle/done/blocked), left empty
-// until a per-window status producer exists.
+// key); Title is the pane title the agent program set for itself (e.g.
+// opencode's "OC | <task>" summary), used as the display label. State is the
+// agent's turn state (idle/done/blocked), left empty until a per-window
+// status producer exists.
 type AgentWindow struct {
 	Session string
 	Index   int
 	Name    string
+	Title   string
 	State   ClaudeState
 }
 

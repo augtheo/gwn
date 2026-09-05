@@ -140,6 +140,7 @@ func agentWindows(session string) []scanner.AgentWindow {
 			Session: session,
 			Index:   w.Index,
 			Name:    w.Name,
+			Title:   w.Title,
 			State:   scanner.ReadAgentState(tmux.AgentKey(session, w.Name)),
 		})
 	}

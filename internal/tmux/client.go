@@ -73,14 +73,22 @@ func KillSession(name string) error {
 type Window struct {
 	Index  int
 	Name   string
+	Title  string
 	Active bool
 }
 
 // ListWindows returns the windows of a session in index order. Returns an
 // error if the session no longer exists.
+//
+// Title is the window's pane title (#{pane_title}) — the string the program
+// running in the pane set via terminal title escape sequences, independent of
+// the window name. Agent programs (opencode, Claude Code) title their window
+// with a summary of what they're working on, which is separate from the name
+// gwn assigned at spawn (e.g. "opencode-2"); callers use Name for targeting
+// and Title for display.
 func ListWindows(session string) ([]Window, error) {
 	out, err := exec.Command("tmux", "list-windows", "-t", session,
-		"-F", "#{window_index}\t#{window_name}\t#{window_active}").Output()
+		"-F", "#{window_index}\t#{window_name}\t#{pane_title}\t#{window_active}").Output()
 	if err != nil {
 		return nil, err
 	}
@@ -89,8 +97,8 @@ func ListWindows(session string) ([]Window, error) {
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 3)
-		if len(parts) != 3 {
+		parts := strings.SplitN(line, "\t", 4)
+		if len(parts) != 4 {
 			continue
 		}
 		idx, err := strconv.Atoi(strings.TrimSpace(parts[0]))
@@ -100,7 +108,8 @@ func ListWindows(session string) ([]Window, error) {
 		windows = append(windows, Window{
 			Index:  idx,
 			Name:   parts[1],
-			Active: strings.TrimSpace(parts[2]) == "1",
+			Title:  parts[2],
+			Active: strings.TrimSpace(parts[3]) == "1",
 		})
 	}
 	return windows, nil
