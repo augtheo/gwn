@@ -44,13 +44,14 @@ func runReview(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid PR number %q: %w", args[1], err)
 	}
 
-	branch, err := scanner.FetchPR(abs, n)
+	worktreePath, branch, existing, err := scanner.CheckoutPR(abs, n)
 	if err != nil {
 		return err
 	}
-	worktreePath, err := scanner.AddWorktree(abs, branch)
-	if err != nil {
-		return err
+	if existing {
+		if err := scanner.SyncPR(worktreePath, n); err != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "warning: %v\n", err)
+		}
 	}
 
 	repoName := filepath.Base(abs)

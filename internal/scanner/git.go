@@ -209,7 +209,7 @@ func bareGitDir(path string) (string, bool) {
 // <repo>-<branch>. It returns the new worktree's path.
 //
 // If a worktree for branch already exists at the expected destination (e.g. a
-// PR reviewed earlier via FetchPR), AddWorktree is idempotent and just
+// PR reviewed earlier via CheckoutPR), AddWorktree is idempotent and just
 // returns its path rather than erroring — this lets callers like Ctrl+R and
 // `gwn review` reattach instead of failing on repeat invocations.
 func AddWorktree(repoPath, branch string) (string, error) {
@@ -483,42 +483,55 @@ func ListOpenPRs(repoPath string) ([]PRInfo, error) {
 	return prs, nil
 }
 
-// FetchPR fetches PR number n's head ref from origin into a local branch
-// named "pr-<n>", so AddWorktree can create a worktree for it exactly like
-// any other branch — it just sees a ref under refs/heads/.
+// CheckoutPR makes PR number n available as a worktree and returns its path
+// and the "pr-<n>" branch name sessions are named after.
 //
-// If pr-<n> is already checked out in a worktree, the fetch is skipped
-// entirely rather than attempted: git refuses to force-update a branch
-// that's checked out elsewhere, and re-fetching isn't needed for AddWorktree
-// to reattach to it. This makes re-reviewing the same PR idempotent instead
-// of erroring.
-func FetchPR(repoPath string, n int) (branch string, err error) {
-	gitDir := repoPath
-	if dir, ok := bareGitDir(repoPath); ok {
-		gitDir = dir
-	}
-
+// If the PR's worktree directory already exists, it's reused as-is (even if
+// its branch was switched since, e.g. by `gh pr checkout`) and synced=true
+// is returned so the caller can SyncPR it. Otherwise the PR head is fetched
+// into refs/heads/pr-<n> and a fresh worktree is added for it. If pr-<n> is
+// checked out in some other worktree, that one is reused.
+func CheckoutPR(repoPath string, n int) (dest, branch string, existing bool, err error) {
 	branch = fmt.Sprintf("pr-%d", n)
+	gitDir, dest := worktreeGitDirAndDest(repoPath, branch)
 
 	for _, wt := range listWorktrees(gitDir) {
-		if wt.Branch == branch {
-			return branch, nil
+		if samePath(wt.Path, dest) || wt.Branch == branch {
+			return wt.Path, branch, true, nil
 		}
 	}
 
 	refspec := fmt.Sprintf("pull/%d/head:%s", n, branch)
 	out, err := exec.Command("git", "-C", gitDir, "fetch", "origin", refspec, "--force").CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("git fetch %s: %s", refspec, cleanGitOutput(out, err))
+		return "", "", false, fmt.Errorf("git fetch %s: %s", refspec, cleanGitOutput(out, err))
 	}
-	return branch, nil
+	dest, err = AddWorktree(repoPath, branch)
+	return dest, branch, false, err
+}
+
+// SyncPR fetches PR n's latest head and fast-forwards the worktree at dest to
+// it. It refuses (with an error) rather than clobbering local commits or a
+// dirty tree.
+func SyncPR(dest string, n int) error {
+	refspec := fmt.Sprintf("pull/%d/head", n)
+	if out, err := exec.Command("git", "-C", dest, "fetch", "origin", refspec).CombinedOutput(); err != nil {
+		return fmt.Errorf("git fetch %s: %s", refspec, cleanGitOutput(out, err))
+	}
+	if exec.Command("git", "-C", dest, "merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD").Run() != nil {
+		return fmt.Errorf("opened existing %s without updating: HEAD has diverged from PR #%d", filepath.Base(dest), n)
+	}
+	if out, err := exec.Command("git", "-C", dest, "merge", "--ff-only", "FETCH_HEAD").CombinedOutput(); err != nil {
+		return fmt.Errorf("opened existing %s without updating: %s", filepath.Base(dest), cleanGitOutput(out, err))
+	}
+	return nil
 }
 
 var PRBranchPattern = regexp.MustCompile(`^pr-(\d+)$`)
 
 // ReviewWindow reports the command the "diff" window should run for branch:
 // reviewCmd with "{pr}" substituted for the PR number, derived from the
-// "pr-<n>" naming convention FetchPR creates. Returns "" for a non-PR
+// "pr-<n>" naming convention CheckoutPR creates. Returns "" for a non-PR
 // branch, meaning the caller should fall back to its default diff command.
 func ReviewWindow(branch, reviewCmd string) (cmd string) {
 	match := PRBranchPattern.FindStringSubmatch(branch)

@@ -75,6 +75,7 @@ type prCheckedOutMsg struct {
 	sessionName  string
 	branch       string
 	err          error
+	syncErr      error
 }
 type spinnerTickMsg struct{}
 type worktreeStatusMsg struct {
@@ -455,7 +456,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = msg.err
 			return m, nil
 		}
-		m.err = nil
+		m.err = msg.syncErr
 		cmd := m.refreshWorkspace(msg.repoPath)
 		return m, tea.Batch(cmd, m.openPath(msg.worktreePath, msg.sessionName, msg.branch))
 
@@ -2434,7 +2435,7 @@ func (m Model) openSelected() tea.Cmd {
 
 // openPath prepares and opens a tmux session for dir/sessionName. The "diff"
 // window runs cfg.ReviewCommand (substituted for that PR number) if branch
-// matches the "pr-<n>" convention FetchPR creates, else cfg.DiffCommand.
+// matches the "pr-<n>" convention CheckoutPR creates, else cfg.DiffCommand.
 func (m Model) openPath(dir, sessionName, branch string) tea.Cmd {
 	diffCmd := scanner.ReviewWindow(branch, m.cfg.ReviewCommand)
 	if diffCmd == "" {
@@ -2749,15 +2750,15 @@ func (m Model) checkoutPR(repoPath string, n int) tea.Cmd {
 	sessionPrefix := m.cfg.SessionPrefix
 
 	return func() tea.Msg {
-		branch, err := scanner.FetchPR(repoPath, n)
+		dest, branch, existing, err := scanner.CheckoutPR(repoPath, n)
 		if err != nil {
 			return prCheckedOutMsg{repoPath: repoPath, err: err}
 		}
-		dest, err := scanner.AddWorktree(repoPath, branch)
-		if err != nil {
-			return prCheckedOutMsg{repoPath: repoPath, err: err}
+		var syncErr error
+		if existing {
+			syncErr = scanner.SyncPR(dest, n)
 		}
 		sessionName := tmux.WorktreeSessionName(sessionPrefix, repoName, branch)
-		return prCheckedOutMsg{repoPath: repoPath, worktreePath: dest, sessionName: sessionName, branch: branch}
+		return prCheckedOutMsg{repoPath: repoPath, worktreePath: dest, sessionName: sessionName, branch: branch, syncErr: syncErr}
 	}
 }
