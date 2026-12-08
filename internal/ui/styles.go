@@ -4,9 +4,10 @@ import "github.com/charmbracelet/lipgloss"
 
 // Catppuccin Mocha palette
 var (
-	colBase    = lipgloss.Color("#1e1e2e")
-	colSurface = lipgloss.Color("#313244")
-	colOverlay = lipgloss.Color("#6c7086")
+	colBase     = lipgloss.Color("#1e1e2e")
+	colSurface  = lipgloss.Color("#313244")
+	colSurface1 = lipgloss.Color("#45475a")
+	colOverlay  = lipgloss.Color("#6c7086")
 	colText    = lipgloss.Color("#cdd6f4")
 	colSubtext = lipgloss.Color("#a6adc8")
 	colBlue    = lipgloss.Color("#89b4fa")
@@ -128,6 +129,20 @@ var (
 
 	styleStatusText = lipgloss.NewStyle().
 			Foreground(colText)
+
+	styleAccentSelected = lipgloss.NewStyle().
+				Foreground(colBlue).
+				Background(colSurface).
+				Bold(true)
+
+	styleAccentVisual = lipgloss.NewStyle().
+				Foreground(colMauve).
+				Background(colSurface1).
+				Bold(true)
+
+	styleMatch = lipgloss.NewStyle().
+			Foreground(colYellow).
+			Bold(true)
 
 	styleTitle = lipgloss.NewStyle().
 			Foreground(colBlue).

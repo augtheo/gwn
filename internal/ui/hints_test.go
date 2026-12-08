@@ -196,3 +196,63 @@ func TestListBoxWrapsItemsCleanly(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteConfirmBoxAndVisualPolish(t *testing.T) {
+	ws := []scanner.Workspace{
+		{
+			Name:       "dotfiles",
+			Path:       "/tmp/dotfiles",
+			Type:       scanner.TypeGitRepo,
+			IsBare:     true,
+			HasSession: false,
+			Worktrees: []scanner.WorktreeInfo{
+				{
+					Path:       "/tmp/dotfiles/main",
+					Branch:     "main",
+					HasSession: true,
+					Agents: []scanner.AgentWindow{
+						{Name: "opencode", Title: "OC | First agent"},
+						{Name: "zsh", Title: "zsh"},
+					},
+				},
+			},
+		},
+	}
+
+	m := New(&config.Config{VimMode: true}, &state.State{}, ws)
+	m.width = 100
+	m.height = 24
+	m.activeView = true
+	m.refilter()
+
+	out := m.View()
+	if !strings.Contains(out, "1/3") {
+		t.Errorf("expected list counter 1/3 in border:\n%s", out)
+	}
+	if !strings.Contains(out, "▎") {
+		t.Errorf("expected left selection accent ▎:\n%s", out)
+	}
+	if !strings.Contains(out, "├─") || !strings.Contains(out, "└─") {
+		t.Errorf("expected tree guides ├─ and └─ for agent sub-rows:\n%s", out)
+	}
+
+	set := matchIndexSet([]int{0, 8, 9}, len("dotfiles"))
+	if !set[0] || !set[9] || !set[11] {
+		t.Errorf("unexpected mapped match indices: %v", set)
+	}
+
+	m.confirmingDelete = true
+	m.deleteTargets = []deleteTarget{
+		{kind: deleteWorktreeKind, label: "feat-1", dirty: true, hasSession: true},
+	}
+	footer := m.renderFooter()
+	if !strings.Contains(footer, "confirm delete") || !strings.Contains(footer, "y/enter") {
+		t.Errorf("expected boxed confirm delete above hint box:\n%s", footer)
+	}
+	wantWidth := m.inputWidth() + 2
+	for i, line := range strings.Split(footer, "\n") {
+		if got := lipgloss.Width(line); got != wantWidth {
+			t.Errorf("delete confirm line %d: got width %d, want %d\n%s", i, got, wantWidth, footer)
+		}
+	}
+}

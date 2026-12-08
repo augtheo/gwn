@@ -184,9 +184,10 @@ type Model struct {
 
 type listItem struct {
 	ws        scanner.Workspace
-	wtIdx     int // -1 = the repo itself, >=0 = worktree index
-	agentIdx  int // -1 = not an agent row, >=0 = index into the row's Agents
-	parentIdx int // index in filtered of the parent repo (for worktrees)
+	wtIdx     int   // -1 = the repo itself, >=0 = worktree index
+	agentIdx  int   // -1 = not an agent row, >=0 = index into the row's Agents
+	parentIdx int   // index in filtered of the parent repo (for worktrees)
+	matchIdx  []int // byte indices in the fuzzy-matched label
 }
 
 type deleteKind int
@@ -834,14 +835,6 @@ func (m Model) inputWidth() int {
 	return w
 }
 
-func (m Model) listContentWidth() int {
-	w := m.inputWidth() - 1
-	if w < 10 {
-		w = 10
-	}
-	return w
-}
-
 func (m Model) listTitle() string {
 	switch {
 	case m.pickingSparseDirs:
@@ -861,6 +854,34 @@ func (m Model) listTitle() string {
 	default:
 		return "workspaces"
 	}
+}
+
+func (m Model) listCounter() string {
+	switch {
+	case m.pickingSparseDirs:
+		if len(m.sparseDirsFiltered) > 0 {
+			return fmt.Sprintf("%d/%d", m.sparseDirsCursor+1, len(m.sparseDirsFiltered))
+		}
+	case m.forkingWorktree, m.cloningRepo:
+		return ""
+	case m.creatingWorktree:
+		if len(m.branchFiltered) > 0 {
+			return fmt.Sprintf("%d/%d", m.branchCursor+1, len(m.branchFiltered))
+		}
+	case m.pickingPR:
+		if len(m.prFiltered) > 0 {
+			return fmt.Sprintf("%d/%d", m.prCursor+1, len(m.prFiltered))
+		}
+	case m.pickingAgent:
+		if len(m.cfg.Agents) > 0 {
+			return fmt.Sprintf("%d/%d", m.agentCursor+1, len(m.cfg.Agents))
+		}
+	default:
+		if len(m.filtered) > 0 {
+			return fmt.Sprintf("%d/%d", m.cursor+1, len(m.filtered))
+		}
+	}
+	return ""
 }
 
 func (m Model) View() string {
@@ -918,7 +939,7 @@ func (m Model) View() string {
 		}
 	}
 
-	listBox := renderListBox(m.listTitle(), body.String(), m.inputWidth(), bodyHeight)
+	listBox := renderListBox(m.listTitle(), m.listCounter(), body.String(), m.inputWidth(), bodyHeight)
 	return indentLines(header.String()+listBox+"\n"+footer, " ")
 }
 
@@ -926,7 +947,7 @@ func indentLines(s, prefix string) string {
 	return prefix + strings.ReplaceAll(s, "\n", "\n"+prefix)
 }
 
-func renderListBox(title, body string, innerWidth, bodyHeight int) string {
+func renderListBox(title, rightTitle, body string, innerWidth, bodyHeight int) string {
 	if innerWidth < 12 {
 		innerWidth = 12
 	}
@@ -935,7 +956,7 @@ func renderListBox(title, body string, innerWidth, bodyHeight int) string {
 	}
 
 	top := styleHintBorder.Render("╭") +
-		renderBorderTitle(title, colSubtext, false, innerWidth) +
+		renderListBorderTop(title, rightTitle, innerWidth) +
 		styleHintBorder.Render("╮")
 	bottom := styleHintBorder.Render("╰" + strings.Repeat("─", innerWidth) + "╯")
 	leftEdge := styleHintBorder.Render("│")
@@ -966,6 +987,32 @@ func renderListBox(title, body string, innerWidth, bodyHeight int) string {
 	return strings.Join(lines, "\n")
 }
 
+func renderListBorderTop(leftTitle, rightTitle string, width int) string {
+	if rightTitle == "" {
+		return renderBorderTitle(leftTitle, colSubtext, false, width)
+	}
+	leftW := 0
+	if leftTitle != "" {
+		leftW = 3 + lipgloss.Width(leftTitle)
+	}
+	rightW := 3 + lipgloss.Width(rightTitle)
+	fill := width - leftW - rightW
+	if fill < 1 {
+		return renderBorderTitle(leftTitle, colSubtext, false, width)
+	}
+	var b strings.Builder
+	if leftTitle != "" {
+		b.WriteString(styleHintBorder.Render("─ "))
+		b.WriteString(lipgloss.NewStyle().Foreground(colSubtext).Render(leftTitle))
+		b.WriteString(styleHintBorder.Render(" "))
+	}
+	b.WriteString(styleHintBorder.Render(strings.Repeat("─", fill)))
+	b.WriteString(styleHintBorder.Render(" "))
+	b.WriteString(lipgloss.NewStyle().Foreground(colOverlay).Render(rightTitle))
+	b.WriteString(styleHintBorder.Render(" ─"))
+	return b.String()
+}
+
 type keyHint struct {
 	key    string
 	desc   string
@@ -981,13 +1028,12 @@ func (m Model) renderFooter() string {
 		frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
 		parts = append(parts, renderStatusBox(frame, status, m.inputWidth()))
 	}
-
 	if m.confirmingDelete {
 		parts = append(parts, m.renderDeleteConfirm())
-	} else {
-		badge, badgeColor, local, global := m.footerHints()
-		parts = append(parts, renderHintBox(badge, badgeColor, local, global, m.inputWidth()))
 	}
+
+	badge, badgeColor, local, global := m.footerHints()
+	parts = append(parts, renderHintBox(badge, badgeColor, local, global, m.inputWidth()))
 	return strings.Join(parts, "\n")
 }
 
@@ -1127,6 +1173,17 @@ func wrapCutPoint(s string, maxWidth int) int {
 
 func (m Model) footerHints() (string, lipgloss.Color, []keyHint, []keyHint) {
 	switch {
+	case m.confirmingDelete:
+		hints := []keyHint{{key: "y/enter", desc: "confirm"}}
+		if hasDeletableBranch(m.deleteTargets) {
+			desc := "confirm + delete branch"
+			if len(m.deleteTargets) > 1 {
+				desc = "confirm + delete branches"
+			}
+			hints = append(hints, keyHint{key: "b", desc: desc})
+		}
+		hints = append(hints, keyHint{key: "any key", desc: "cancel"})
+		return "", "", hints, nil
 	case m.pickingSparseDirs:
 		action := "full checkout"
 		if n := len(m.sparseDirsSelected); n > 0 {
@@ -1507,6 +1564,81 @@ func (m Model) halfPage() int {
 	return h
 }
 
+func withBg(s lipgloss.Style, bg lipgloss.Color) lipgloss.Style {
+	if bg == "" {
+		return s
+	}
+	return s.Background(bg)
+}
+
+func bgSpaces(n int, bg lipgloss.Color) string {
+	if n <= 0 {
+		return ""
+	}
+	s := strings.Repeat(" ", n)
+	if bg == "" {
+		return s
+	}
+	return lipgloss.NewStyle().Background(bg).Render(s)
+}
+
+func padLeftBg(s string, width int, bg lipgloss.Color) string {
+	pad := width - lipgloss.Width(s)
+	if pad <= 0 {
+		return s
+	}
+	return bgSpaces(pad, bg) + s
+}
+
+func matchIndexSet(indices []int, slashPos int) map[int]bool {
+	if len(indices) == 0 {
+		return nil
+	}
+	set := make(map[int]bool, len(indices))
+	for _, idx := range indices {
+		if slashPos >= 0 {
+			switch {
+			case idx == slashPos:
+				idx = slashPos + 1
+			case idx > slashPos:
+				idx += 2
+			}
+		}
+		set[idx] = true
+	}
+	return set
+}
+
+func renderHighlighted(text string, matches map[int]bool, baseStyle, matchStyle lipgloss.Style) string {
+	if len(matches) == 0 {
+		return baseStyle.Render(text)
+	}
+	var b strings.Builder
+	var run strings.Builder
+	inMatch := false
+	flush := func() {
+		if run.Len() == 0 {
+			return
+		}
+		if inMatch {
+			b.WriteString(matchStyle.Render(run.String()))
+		} else {
+			b.WriteString(baseStyle.Render(run.String()))
+		}
+		run.Reset()
+	}
+	for byteIdx, r := range text {
+		m := matches[byteIdx]
+		if m != inMatch {
+			flush()
+			inMatch = m
+		}
+		run.WriteRune(r)
+	}
+	flush()
+	return b.String()
+}
+
 func (m Model) renderItem(i int) string {
 	item := m.filtered[i]
 	selected := i == m.cursor
@@ -1517,76 +1649,118 @@ func (m Model) renderItem(i int) string {
 	}
 	ws := item.ws
 
+	var rowBg lipgloss.Color
+	accent := " "
+	switch {
+	case selected:
+		rowBg = colSurface
+		accent = styleAccentSelected.Render("▎")
+	case inVisual:
+		rowBg = colSurface1
+		accent = styleAccentVisual.Render("▎")
+	}
+
+	rowW := m.inputWidth()
+	matchStyle := withBg(styleMatch, rowBg)
+	treeStyle := withBg(styleDim, rowBg)
+
 	if item.agentIdx >= 0 {
 		agents := m.agentsFor(item)
 		if item.agentIdx >= len(agents) {
 			return ""
 		}
 		agent := agents[item.agentIdx]
-		// The row's main element is the agent's own title (the task it set
-		// via its terminal title, e.g. opencode's task string). The window
-		// name — the tool identity, e.g. "opencode-2" — and the turn state
-		// sit in fixed-width columns on the right, so their position never
-		// shifts as the state text appears/disappears. Coloured parts stay
-		// outside the styled body so ANSI codes can't skew width math.
+		baseStyle := withBg(lipgloss.NewStyle().Foreground(colSubtext), rowBg)
+		if selected {
+			baseStyle = baseStyle.Foreground(colText)
+		}
+
 		nameCol, stateCol := 12, 10
-		rowW := m.listContentWidth()
-		state := m.renderAgentState(agent.State)
-		bodyWidth := rowW - nameCol - stateCol
-		prefix := "      " + m.agentIcon()
-		maxTitle := bodyWidth - 3 - lipgloss.Width(prefix) // 3 = styleWorktree* PaddingLeft
+		rightMargin := 1
+		bodyWidth := rowW - nameCol - stateCol - rightMargin
+
+		guide := "├─ "
+		if item.agentIdx == len(agents)-1 {
+			guide = "└─ "
+		}
+		indent := "   "
+		icon := m.agentIcon()
+		prefixW := 1 + len(indent) + lipgloss.Width(guide) + lipgloss.Width(icon)
+		maxTitle := bodyWidth - prefixW
 		if maxTitle < 1 {
 			maxTitle = 1
 		}
-		body := prefix + agentTitle(agent, maxTitle)
-		if minW := lipgloss.Width(body) + 3; bodyWidth < minW {
-			bodyWidth = minW
-		}
-		// Right-align the name into its column, then the state into its own.
-		label := styleAgentName.Render(padLeft(" "+agent.Name, nameCol))
-		state = padLeft(state, stateCol)
-		switch {
-		case selected:
-			return styleWorktreeSelected.Width(bodyWidth).Render(body) + label + state
-		case inVisual:
-			return styleWorktreeVisual.Width(bodyWidth).Render(body) + label + state
-		}
-		return styleWorktreeItem.Width(bodyWidth).Render(body) + label + state
+		title := agentTitle(agent, maxTitle)
+		usedW := prefixW + lipgloss.Width(title)
+
+		left := accent +
+			baseStyle.Render(indent) +
+			treeStyle.Render(guide) +
+			baseStyle.Render(icon+title) +
+			bgSpaces(bodyWidth-usedW, rowBg)
+
+		label := withBg(styleAgentName, rowBg).Render(padLeft(" "+agent.Name, nameCol))
+		state := padLeftBg(m.renderAgentState(agent.State, rowBg), stateCol, rowBg)
+		return left + label + state + bgSpaces(rightMargin, rowBg)
 	}
 
 	if item.wtIdx >= 0 {
 		wt := ws.Worktrees[item.wtIdx]
+		baseStyle := withBg(lipgloss.NewStyle().Foreground(colSubtext), rowBg)
+		if selected {
+			baseStyle = baseStyle.Foreground(colText).Bold(true)
+		}
+
 		label := wt.Branch
 		wtIcon := m.worktreeIcon()
-		if m.activeView || item.parentIdx < 0 {
+		slashPos := -1
+		isFlat := m.activeView || item.parentIdx < 0
+		if isFlat {
 			label = ws.Name + " / " + wt.Branch
+			slashPos = len(ws.Name)
 			if ws.IsMonorepo {
 				wtIcon = m.monorepoIcon()
 			}
 		}
-		// Plain text body first, coloured parts appended outside the style render
-		// to avoid ANSI codes inside a Width-constrained Render call.
-		body := "   " + wtIcon + label
+
 		trailingBlock := m.renderStatusBlock(wt.Dirty, wt.MergedLocal, wt.PushedRemote, wt.LastCommit,
-			wt.HasSession, wt.MemoryBytes, wt.CPUPercent, wt.ClaudeState, m.importingReview && selected)
-		bodyWidth := m.listContentWidth() - lipgloss.Width(trailingBlock)
-		if maxBody := bodyWidth - 3; maxBody > 1 && lipgloss.Width(body) > maxBody {
-			body = truncateString(body, maxBody)
+			wt.HasSession, wt.MemoryBytes, wt.CPUPercent, wt.ClaudeState, m.importingReview && selected, rowBg)
+		rightMargin := 1
+		bodyWidth := rowW - lipgloss.Width(trailingBlock) - rightMargin
+
+		var prefix strings.Builder
+		prefixW := 1
+		prefix.WriteString(accent)
+		if isFlat {
+			prefix.WriteString(baseStyle.Render(" " + wtIcon))
+			prefixW += 1 + lipgloss.Width(wtIcon)
+		} else {
+			guide := "└─ "
+			if i+1 < len(m.filtered) && m.filtered[i+1].wtIdx >= 0 && m.filtered[i+1].parentIdx == item.parentIdx {
+				guide = "├─ "
+			}
+			prefix.WriteString(baseStyle.Render(" "))
+			prefix.WriteString(treeStyle.Render(guide))
+			prefix.WriteString(baseStyle.Render(wtIcon))
+			prefixW += 1 + lipgloss.Width(guide) + lipgloss.Width(wtIcon)
 		}
-		if minW := lipgloss.Width(body) + 3; bodyWidth < minW {
-			bodyWidth = minW
+
+		maxLabel := bodyWidth - prefixW
+		if maxLabel > 1 && lipgloss.Width(label) > maxLabel {
+			label = truncateString(label, maxLabel)
 		}
-		switch {
-		case selected:
-			return styleWorktreeSelected.Width(bodyWidth).Render(body) + trailingBlock
-		case inVisual:
-			return styleWorktreeVisual.Width(bodyWidth).Render(body) + trailingBlock
-		}
-		return styleWorktreeItem.Width(bodyWidth).Render(body) + trailingBlock
+		usedW := prefixW + lipgloss.Width(label)
+		renderedLabel := renderHighlighted(label, matchIndexSet(item.matchIdx, slashPos), baseStyle, matchStyle)
+
+		return prefix.String() + renderedLabel + bgSpaces(bodyWidth-usedW, rowBg) + trailingBlock + bgSpaces(rightMargin, rowBg)
+	}
+
+	baseStyle := withBg(lipgloss.NewStyle().Foreground(colText), rowBg)
+	if selected {
+		baseStyle = baseStyle.Bold(true)
 	}
 
 	icon := m.icon(ws)
-
 	expandHint := ""
 	if !m.activeView && canExpand(ws) {
 		if m.expanded[ws.Path] {
@@ -1596,40 +1770,38 @@ func (m Model) renderItem(i int) string {
 		}
 	}
 
-	// Build plain-text body so Width calculation inside Render is accurate.
-	body := icon + ws.Name + expandHint
-
-	// Coloured parts are appended after Render to stay outside the width budget.
 	branch := ""
 	if ws.Branch != "" {
-		branch = styleBranch.Render(" " + ws.Branch)
+		branch = withBg(styleBranch, rowBg).Render(" " + ws.Branch)
 	}
-	// A plain repo's Worktrees always includes its own directory as one
-	// entry (see detectWorkspace), so the same dirty/merged/pushed/age
-	// status a linked worktree row shows is available here too — a bare
-	// container has no working tree of its own and never matches.
 	dirty, mergedLocal, pushedRemote, lastCommit := false, false, false, time.Time{}
 	if self, ok := selfWorktree(ws); ok {
 		dirty, mergedLocal, pushedRemote, lastCommit = self.Dirty, self.MergedLocal, self.PushedRemote, self.LastCommit
 	}
 	trailingBlock := m.renderStatusBlock(dirty, mergedLocal, pushedRemote, lastCommit,
-		ws.HasSession, ws.MemoryBytes, ws.CPUPercent, ws.ClaudeState, m.fetchingPaths[ws.Path])
+		ws.HasSession, ws.MemoryBytes, ws.CPUPercent, ws.ClaudeState, m.fetchingPaths[ws.Path], rowBg)
 
-	trailing := lipgloss.Width(branch) + lipgloss.Width(trailingBlock)
-	bodyWidth := m.listContentWidth() - trailing
-	if maxBody := bodyWidth - 1; maxBody > 1 && lipgloss.Width(body) > maxBody {
-		body = truncateString(body, maxBody)
+	rightMargin := 1
+	trailing := lipgloss.Width(branch) + lipgloss.Width(trailingBlock) + rightMargin
+	bodyWidth := rowW - trailing
+
+	prefixW := 2 + lipgloss.Width(icon) // accent + space + icon
+	hintW := lipgloss.Width(expandHint)
+	name := ws.Name
+	if maxName := bodyWidth - prefixW - hintW; maxName > 1 && lipgloss.Width(name) > maxName {
+		name = truncateString(name, maxName)
 	}
-	if minW := lipgloss.Width(body) + 1; bodyWidth < minW {
-		bodyWidth = minW
-	}
-	switch {
-	case selected:
-		return styleSelected.Width(bodyWidth).Render(body) + branch + trailingBlock
-	case inVisual:
-		return styleVisual.Width(bodyWidth).Render(body) + branch + trailingBlock
-	}
-	return styleNormal.Width(bodyWidth).Render(body) + branch + trailingBlock
+	usedW := prefixW + lipgloss.Width(name) + hintW
+	renderedName := renderHighlighted(name, matchIndexSet(item.matchIdx, -1), baseStyle, matchStyle)
+
+	return accent +
+		baseStyle.Render(" "+icon) +
+		renderedName +
+		baseStyle.Render(expandHint) +
+		bgSpaces(bodyWidth-usedW, rowBg) +
+		branch +
+		trailingBlock +
+		bgSpaces(rightMargin, rowBg)
 }
 
 // selfWorktree returns the WorktreeInfo for ws's own directory — the
@@ -1671,44 +1843,44 @@ const (
 // above). spinning overrides the session dot with a busy spinner frame,
 // e.g. while a fetch or review import is running against this row.
 func (m Model) renderStatusBlock(dirty, mergedLocal, pushedRemote bool, lastCommit time.Time,
-	hasSession bool, memoryBytes uint64, cpuPercent float64, claudeState scanner.ClaudeState, spinning bool) string {
+	hasSession bool, memoryBytes uint64, cpuPercent float64, claudeState scanner.ClaudeState, spinning bool, rowBg lipgloss.Color) string {
 	dirtyCol := ""
 	if dirty {
-		dirtyCol = styleDirty.Render(" " + iconDirty)
+		dirtyCol = withBg(styleDirty, rowBg).Render(" " + iconDirty)
 	}
 	mergedCol := ""
 	if mergedLocal {
-		mergedCol = styleMerged.Render(" " + iconMerged)
+		mergedCol = withBg(styleMerged, rowBg).Render(" " + iconMerged)
 	}
 	pushedCol := ""
 	if pushedRemote {
-		pushedCol = stylePushed.Render(" " + iconPushed)
+		pushedCol = withBg(stylePushed, rowBg).Render(" " + iconPushed)
 	}
 	ageCol := ""
 	if !lastCommit.IsZero() {
-		ageCol = styleLastCommit.Render(" " + humanizeSince(lastCommit))
+		ageCol = withBg(styleLastCommit, rowBg).Render(" " + humanizeSince(lastCommit))
 	}
-	dotCol := styleSessionNone.Render(" " + iconDot)
+	dotCol := withBg(styleSessionNone, rowBg).Render(" " + iconDot)
 	if hasSession {
-		dotCol = styleSessionActive.Render(" " + iconDot)
+		dotCol = withBg(styleSessionActive, rowBg).Render(" " + iconDot)
 	}
 	if spinning {
-		dotCol = styleSpinner.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
+		dotCol = withBg(styleSpinner, rowBg).Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
 	}
-	return padLeft(dirtyCol, colDirty) +
-		padLeft(mergedCol, colMerged) +
-		padLeft(pushedCol, colPushed) +
-		padLeft(ageCol, colAge) +
-		padLeft(m.renderResourceUsage(hasSession, memoryBytes, cpuPercent), colUsage) +
-		padLeft(dotCol, colDot) +
-		padLeft(m.renderClaudeHint(hasSession, claudeState), colClaude)
+	return padLeftBg(dirtyCol, colDirty, rowBg) +
+		padLeftBg(mergedCol, colMerged, rowBg) +
+		padLeftBg(pushedCol, colPushed, rowBg) +
+		padLeftBg(ageCol, colAge, rowBg) +
+		padLeftBg(m.renderResourceUsage(hasSession, memoryBytes, cpuPercent, rowBg), colUsage, rowBg) +
+		padLeftBg(dotCol, colDot, rowBg) +
+		padLeftBg(m.renderClaudeHint(hasSession, claudeState, rowBg), colClaude, rowBg)
 }
 
-func (m Model) renderResourceUsage(hasSession bool, memoryBytes uint64, cpuPercent float64) string {
+func (m Model) renderResourceUsage(hasSession bool, memoryBytes uint64, cpuPercent float64, rowBg lipgloss.Color) string {
 	if !hasSession || (memoryBytes == 0 && cpuPercent == 0) {
 		return ""
 	}
-	return styleResource.Render(fmt.Sprintf(" %s %.0f%%", humanizeBytes(memoryBytes), cpuPercent))
+	return withBg(styleResource, rowBg).Render(fmt.Sprintf(" %s %.0f%%", humanizeBytes(memoryBytes), cpuPercent))
 }
 
 func humanizeBytes(bytes uint64) string {
@@ -1733,14 +1905,14 @@ func humanizeBytes(bytes uint64) string {
 // Herd's vocabulary: "working" (green, actively processing) with a spinner,
 // "idle" (grey, done — your turn), "blocked" (red, needs input). Returns ""
 // for an unknown state (no producer has written a status file yet).
-func (m Model) renderAgentState(state scanner.ClaudeState) string {
+func (m Model) renderAgentState(state scanner.ClaudeState, rowBg lipgloss.Color) string {
 	switch state {
 	case scanner.ClaudeStateRunning:
-		return styleAgentWorking.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " working")
+		return withBg(styleAgentWorking, rowBg).Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " working")
 	case scanner.ClaudeStateWaiting:
-		return styleAgentIdle.Render(" idle")
+		return withBg(styleAgentIdle, rowBg).Render(" idle")
 	case scanner.ClaudeStateAttention:
-		return styleAgentBlocked.Render(" blocked")
+		return withBg(styleAgentBlocked, rowBg).Render(" blocked")
 	default:
 		return ""
 	}
@@ -1785,17 +1957,17 @@ func padLeft(s string, width int) string {
 // renderClaudeHint renders a small indicator of a workspace's Claude Code
 // turn state (running / waiting on you / needs attention), or "" if there's
 // no session or no known state.
-func (m Model) renderClaudeHint(hasSession bool, state scanner.ClaudeState) string {
+func (m Model) renderClaudeHint(hasSession bool, state scanner.ClaudeState, rowBg lipgloss.Color) string {
 	if !hasSession {
 		return ""
 	}
 	switch state {
 	case scanner.ClaudeStateRunning:
-		return styleSpinner.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
+		return withBg(styleSpinner, rowBg).Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
 	case scanner.ClaudeStateWaiting:
-		return styleClaudeWaiting.Render(" " + iconClaudeWaiting)
+		return withBg(styleClaudeWaiting, rowBg).Render(" " + iconClaudeWaiting)
 	case scanner.ClaudeStateAttention:
-		return styleClaudeAttention.Render(" " + iconClaudeAttention)
+		return withBg(styleClaudeAttention, rowBg).Render(" " + iconClaudeAttention)
 	default:
 		return ""
 	}
@@ -1805,38 +1977,55 @@ func (m Model) renderClaudeHint(hasSession bool, state scanner.ClaudeState) stri
 // single-line summary for one target, or a listed breakdown (flagging dirty
 // or unpushed targets) when several are queued from a visual selection.
 func (m Model) renderDeleteConfirm() string {
-	warn := lipgloss.NewStyle().Foreground(colRed)
-
-	hints := "y: confirm  any other key: cancel"
-	if hasDeletableBranch(m.deleteTargets) {
-		if len(m.deleteTargets) == 1 {
-			hints = "y: confirm  b: confirm + delete branch  any other key: cancel"
-		} else {
-			hints = "y: confirm  b: confirm + delete branches  any other key: cancel"
-		}
+	innerWidth := m.inputWidth()
+	if innerWidth < 12 {
+		innerWidth = 12
 	}
+	contentWidth := innerWidth - 2
 
+	var rows []string
 	if len(m.deleteTargets) == 1 {
 		t := m.deleteTargets[0]
 		what := "worktree "
 		if t.kind == deleteWorkspaceKind {
 			what = "workspace "
 		}
-		return warn.Render("  delete "+what+t.label+deleteTargetNote(t)+"? ") +
-			styleHints.Render(hints)
+		rows = append(rows, "delete "+what+t.label+deleteTargetNote(t)+"?")
+	} else {
+		rows = append(rows, fmt.Sprintf("delete %d selected:", len(m.deleteTargets)))
+		const maxShown = 6
+		for i, t := range m.deleteTargets {
+			if i >= maxShown {
+				rows = append(rows, fmt.Sprintf("  … and %d more", len(m.deleteTargets)-maxShown))
+				break
+			}
+			kind := "worktree"
+			if t.kind == deleteWorkspaceKind {
+				kind = "workspace"
+			}
+			rows = append(rows, "  • "+kind+" "+t.label+deleteTargetNote(t))
+		}
 	}
 
-	var b strings.Builder
-	b.WriteString(warn.Render(fmt.Sprintf("  delete %d selected:", len(m.deleteTargets))) + "\n")
-	for _, t := range m.deleteTargets {
-		kind := "worktree"
-		if t.kind == deleteWorkspaceKind {
-			kind = "workspace"
-		}
-		b.WriteString(warn.Render("    "+kind+" "+t.label+deleteTargetNote(t)) + "\n")
+	const label = "confirm delete"
+	title := styleErrorText.Bold(true).Render(label)
+	fill := innerWidth - 3 - len(label)
+	if fill < 0 {
+		fill = 0
 	}
-	b.WriteString(styleHints.Render(hints))
-	return b.String()
+	top := styleErrorBorder.Render("╭─ ") + title + styleErrorBorder.Render(" "+strings.Repeat("─", fill)+"╮")
+	bottom := styleErrorBorder.Render("╰" + strings.Repeat("─", innerWidth) + "╯")
+	leftEdge := styleErrorBorder.Render("│") + " "
+	rightEdge := " " + styleErrorBorder.Render("│")
+
+	lines := make([]string, 0, len(rows)+2)
+	lines = append(lines, top)
+	for _, r := range rows {
+		text := truncateString(r, contentWidth)
+		lines = append(lines, leftEdge+styleErrorText.Render(padRight(text, contentWidth))+rightEdge)
+	}
+	lines = append(lines, bottom)
+	return strings.Join(lines, "\n")
 }
 
 func hasDeletableBranch(targets []deleteTarget) bool {
@@ -3282,7 +3471,9 @@ func (m *Model) buildTreeFiltered() []listItem {
 	matches := fuzzy.Find(query, labels)
 	filtered := make([]listItem, 0, len(matches))
 	for _, match := range matches {
-		filtered = append(filtered, items[match.Index])
+		item := items[match.Index]
+		item.matchIdx = match.MatchedIndexes
+		filtered = append(filtered, item)
 	}
 	return filtered
 }
@@ -3331,7 +3522,9 @@ func (m *Model) buildActiveFiltered() []listItem {
 		matches := fuzzy.Find(query, labels)
 		kept := make([]parent, 0, len(matches))
 		for _, match := range matches {
-			kept = append(kept, parents[match.Index])
+			p := parents[match.Index]
+			p.item.matchIdx = match.MatchedIndexes
+			kept = append(kept, p)
 		}
 		parents = kept
 	}
