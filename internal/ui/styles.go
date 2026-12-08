@@ -117,6 +117,18 @@ var (
 	styleHintDesc = lipgloss.NewStyle().
 			Foreground(colOverlay)
 
+	styleErrorBorder = lipgloss.NewStyle().
+				Foreground(colRed)
+
+	styleErrorText = lipgloss.NewStyle().
+			Foreground(colRed)
+
+	styleStatusBorder = lipgloss.NewStyle().
+				Foreground(colBlue)
+
+	styleStatusText = lipgloss.NewStyle().
+			Foreground(colText)
+
 	styleTitle = lipgloss.NewStyle().
 			Foreground(colBlue).
 			Bold(true).

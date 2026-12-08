@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -74,5 +75,75 @@ func TestSplitHintBoxDivider(t *testing.T) {
 	narrow := m.renderFooter()
 	if strings.Contains(narrow, "┬") {
 		t.Fatalf("expected single-pane fallback at width 36:\n%s", narrow)
+	}
+}
+
+func TestErrorBoxStacksAboveHints(t *testing.T) {
+	m := New(&config.Config{VimMode: true}, &state.State{}, nil)
+	m.width = 80
+	m.height = 30
+	m.mode = modeNormal
+	m.err = errors.New("git clone: Cloning into bare repository '/Users/augustine.theodore@cognitedata.com/projects/augtheo/fjie/.bare'...\nremote: Repository not found.\nfatal: repository 'https://github.com/cij/fjie.git/' not found")
+
+	footer := m.renderFooter()
+	errIdx := strings.Index(footer, "error")
+	normalIdx := strings.Index(footer, "NORMAL")
+	if errIdx < 0 || normalIdx < 0 || errIdx >= normalIdx {
+		t.Fatalf("expected error box above NORMAL hint box:\n%s", footer)
+	}
+
+	wantWidth := m.inputWidth() + 2
+	for i, line := range strings.Split(footer, "\n") {
+		if got := lipgloss.Width(line); got != wantWidth {
+			t.Errorf("line %d: got width %d, want %d\n%s", i, got, wantWidth, footer)
+		}
+	}
+
+	out := m.View()
+	if lines := strings.Count(out, "\n") + 1; lines != m.height {
+		t.Fatalf("got %d lines, want %d", lines, m.height)
+	}
+}
+
+func TestStatusBoxStacksAboveHints(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*Model)
+		want  string
+	}{
+		{"busy", func(m *Model) { m.busyStatus = "cloning owner/repo..." }, "cloning owner/repo..."},
+		{"pr-loading", func(m *Model) { m.pickingPR = true; m.prLoading = true }, "loading PRs..."},
+		{"branch-loading", func(m *Model) { m.creatingWorktree = true; m.branchLoading = true }, "loading branches..."},
+		{"sparse-loading", func(m *Model) { m.pickingSparseDirs = true; m.sparseDirsLoading = true }, "loading directories..."},
+		{"importing-review", func(m *Model) { m.importingReview = true }, "importing review..."},
+		{"fetching-one", func(m *Model) { m.fetchingPaths["/tmp/gwn"] = true }, "fetching gwn..."},
+		{"fetching-many", func(m *Model) { m.fetchingPaths["/tmp/a"] = true; m.fetchingPaths["/tmp/b"] = true }, "fetching 2 repos..."},
+	}
+
+	for _, tc := range cases {
+		m := New(&config.Config{VimMode: true}, &state.State{}, nil)
+		m.width = 80
+		m.height = 30
+		m.mode = modeNormal
+		tc.setup(&m)
+
+		footer := m.renderFooter()
+		statusIdx := strings.Index(footer, tc.want)
+		hintIdx := strings.LastIndex(footer, "╭")
+		if statusIdx < 0 || hintIdx < 0 || statusIdx >= hintIdx {
+			t.Errorf("%s: expected status %q above hint box:\n%s", tc.name, tc.want, footer)
+		}
+
+		wantWidth := m.inputWidth() + 2
+		for i, line := range strings.Split(footer, "\n") {
+			if got := lipgloss.Width(line); got != wantWidth {
+				t.Errorf("%s line %d: got width %d, want %d\n%s", tc.name, i, got, wantWidth, footer)
+			}
+		}
+
+		out := m.View()
+		if lines := strings.Count(out, "\n") + 1; lines != m.height {
+			t.Errorf("%s: got %d lines, want %d", tc.name, lines, m.height)
+		}
 	}
 }

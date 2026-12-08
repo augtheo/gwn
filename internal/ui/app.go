@@ -855,7 +855,9 @@ func (m Model) View() string {
 	var body strings.Builder
 	switch {
 	case m.pickingSparseDirs:
-		body.WriteString(m.renderSparseDirList() + "\n")
+		if s := m.renderSparseDirList(); s != "" {
+			body.WriteString(s + "\n")
+		}
 	case m.forkingWorktree:
 		line := styleHints.Render(" creating new branch from " + m.forkBaseLabel())
 		if m.sparseCheckout {
@@ -863,11 +865,15 @@ func (m Model) View() string {
 		}
 		body.WriteString(line + "\n")
 	case m.creatingWorktree:
-		body.WriteString(m.renderBranchList() + "\n")
+		if s := m.renderBranchList(); s != "" {
+			body.WriteString(s + "\n")
+		}
 	case m.cloningRepo:
 		body.WriteString(m.renderCloneForm() + "\n")
 	case m.pickingPR:
-		body.WriteString(m.renderPRList() + "\n")
+		if s := m.renderPRList(); s != "" {
+			body.WriteString(s + "\n")
+		}
 	case m.pickingAgent:
 		body.WriteString(m.renderAgentPicker() + "\n")
 	case m.activeView && len(m.filtered) == 0:
@@ -901,18 +907,156 @@ type keyHint struct {
 }
 
 func (m Model) renderFooter() string {
-	switch {
-	case m.err != nil:
-		return lipgloss.NewStyle().Foreground(colRed).Render("  error: " + m.err.Error())
-	case m.busyStatus != "":
+	var parts []string
+	if m.err != nil {
+		parts = append(parts, renderErrorBox(m.err.Error(), m.inputWidth()))
+	}
+	if status := m.activeSpinnerStatus(); status != "" {
 		frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
-		return " " + styleSpinner.Render(frame) + styleHints.Render(m.busyStatus)
-	case m.confirmingDelete:
-		return m.renderDeleteConfirm()
+		parts = append(parts, renderStatusBox(frame, status, m.inputWidth()))
 	}
 
-	badge, badgeColor, local, global := m.footerHints()
-	return renderHintBox(badge, badgeColor, local, global, m.inputWidth())
+	if m.confirmingDelete {
+		parts = append(parts, m.renderDeleteConfirm())
+	} else {
+		badge, badgeColor, local, global := m.footerHints()
+		parts = append(parts, renderHintBox(badge, badgeColor, local, global, m.inputWidth()))
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (m Model) activeSpinnerStatus() string {
+	if m.busyStatus != "" {
+		return m.busyStatus
+	}
+	switch {
+	case m.pickingPR && m.prLoading && len(m.prAll) == 0:
+		return "loading PRs..."
+	case m.creatingWorktree && m.branchLoading && len(m.branchAll) == 0:
+		return "loading branches..."
+	case m.pickingSparseDirs && m.sparseDirsLoading && len(m.sparseDirsAll) == 0:
+		return "loading directories..."
+	case m.importingReview:
+		return "importing review..."
+	case len(m.fetchingPaths) == 1:
+		for p := range m.fetchingPaths {
+			return fmt.Sprintf("fetching %s...", filepath.Base(p))
+		}
+	case len(m.fetchingPaths) > 1:
+		return fmt.Sprintf("fetching %d repos...", len(m.fetchingPaths))
+	}
+	return ""
+}
+
+func renderStatusBox(frame, msg string, innerWidth int) string {
+	if innerWidth < 12 {
+		innerWidth = 12
+	}
+	contentWidth := innerWidth - 2
+
+	top := styleStatusBorder.Render("╭" + strings.Repeat("─", innerWidth) + "╮")
+	bottom := styleStatusBorder.Render("╰" + strings.Repeat("─", innerWidth) + "╯")
+
+	prefixW := lipgloss.Width(frame) + 1
+	maxMsg := contentWidth - prefixW
+	if maxMsg < 1 {
+		maxMsg = 1
+	}
+	text := truncateString(msg, maxMsg)
+	pad := contentWidth - prefixW - lipgloss.Width(text)
+	if pad < 0 {
+		pad = 0
+	}
+
+	body := styleStatusBorder.Render("│") + " " +
+		styleSpinner.Render(frame) + " " +
+		styleStatusText.Render(text) + strings.Repeat(" ", pad) +
+		" " + styleStatusBorder.Render("│")
+
+	return top + "\n" + body + "\n" + bottom
+}
+
+func renderErrorBox(msg string, innerWidth int) string {
+	if innerWidth < 12 {
+		innerWidth = 12
+	}
+	contentWidth := innerWidth - 2
+
+	title := styleErrorText.Bold(true).Render("error")
+	fill := innerWidth - 3 - len("error")
+	if fill < 0 {
+		fill = 0
+	}
+	top := styleErrorBorder.Render("╭─ ") + title + styleErrorBorder.Render(" "+strings.Repeat("─", fill)+"╮")
+	bottom := styleErrorBorder.Render("╰" + strings.Repeat("─", innerWidth) + "╯")
+
+	wrapped := wrapErrorLines(msg, contentWidth, 6)
+	leftEdge := styleErrorBorder.Render("│") + " "
+	rightEdge := " " + styleErrorBorder.Render("│")
+
+	lines := make([]string, 0, len(wrapped)+2)
+	lines = append(lines, top)
+	for _, l := range wrapped {
+		lines = append(lines, leftEdge+styleErrorText.Render(padRight(l, contentWidth))+rightEdge)
+	}
+	lines = append(lines, bottom)
+	return strings.Join(lines, "\n")
+}
+
+func wrapErrorLines(msg string, width, maxLines int) []string {
+	msg = strings.ReplaceAll(msg, "\r\n", "\n")
+	msg = strings.ReplaceAll(msg, "\r", "\n")
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return []string{""}
+	}
+
+	var out []string
+	for _, raw := range strings.Split(msg, "\n") {
+		raw = strings.TrimRight(raw, " \t")
+		if raw == "" {
+			continue
+		}
+		for lipgloss.Width(raw) > width {
+			cut := wrapCutPoint(raw, width)
+			out = append(out, strings.TrimRight(raw[:cut], " "))
+			raw = strings.TrimLeft(raw[cut:], " ")
+		}
+		out = append(out, raw)
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	if maxLines > 0 && len(out) > maxLines {
+		out = out[:maxLines]
+		out[maxLines-1] = truncateString(out[maxLines-1], width-1) + "…"
+		if lipgloss.Width(out[maxLines-1]) > width {
+			out[maxLines-1] = truncateString(out[maxLines-1], width)
+		}
+	}
+	return out
+}
+
+func wrapCutPoint(s string, maxWidth int) int {
+	lastSpace := -1
+	w := 0
+	for i, r := range s {
+		rw := lipgloss.Width(string(r))
+		if w+rw > maxWidth {
+			if lastSpace > 0 {
+				return lastSpace
+			}
+			if i == 0 {
+				return len(string(r))
+			}
+			return i
+		}
+		if r == ' ' {
+			lastSpace = i
+		}
+		w += rw
+	}
+	return len(s)
 }
 
 func (m Model) footerHints() (string, lipgloss.Color, []keyHint, []keyHint) {
@@ -1654,7 +1798,7 @@ func deleteTargetNote(t deleteTarget) string {
 // renderPRList renders the Ctrl+R PR picker in place of the workspace list.
 func (m Model) renderPRList() string {
 	if m.prLoading && len(m.prAll) == 0 {
-		return styleHints.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " loading PRs...")
+		return ""
 	}
 	if len(m.prFiltered) == 0 {
 		return styleHints.Render(" no open PRs")
@@ -1693,7 +1837,7 @@ func (m Model) renderPRList() string {
 
 func (m Model) renderBranchList() string {
 	if m.branchLoading && len(m.branchAll) == 0 {
-		return styleHints.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " loading branches...")
+		return ""
 	}
 	if len(m.branchFiltered) == 0 {
 		query := strings.TrimSpace(m.input.Value())
@@ -2151,7 +2295,7 @@ func (m Model) confirmPickSparseDirs() (tea.Model, tea.Cmd) {
 
 func (m Model) renderSparseDirList() string {
 	if m.sparseDirsLoading && len(m.sparseDirsAll) == 0 {
-		return styleHints.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " loading directories...")
+		return ""
 	}
 	if len(m.sparseDirsFiltered) == 0 {
 		if len(m.sparseDirsAll) == 0 {
