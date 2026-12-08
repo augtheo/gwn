@@ -105,6 +105,15 @@ var (
 			Foreground(colOverlay).
 			PaddingLeft(1)
 
+	styleHintBorder = lipgloss.NewStyle().
+			Foreground(colOverlay)
+
+	styleHintKey = lipgloss.NewStyle().
+			Foreground(colBlue)
+
+	styleHintDesc = lipgloss.NewStyle().
+			Foreground(colOverlay)
+
 	styleTitle = lipgloss.NewStyle().
 			Foreground(colBlue).
 			Bold(true).

@@ -826,92 +826,346 @@ func (m *Model) collapseOrJumpToParent() {
 	}
 }
 
+func (m Model) inputWidth() int {
+	w := m.width - 6
+	if w < 20 {
+		w = 20
+	}
+	return w
+}
+
 func (m Model) View() string {
 	if m.quitting {
 		return ""
 	}
 
-	var b strings.Builder
+	var header strings.Builder
+	header.WriteString(styleTitle.PaddingBottom(0).Render("gwn") + "\n")
+	header.WriteString(" " + m.renderViewTabs() + "\n\n")
 
-	b.WriteString(styleTitle.PaddingBottom(0).Render("gwn") + "\n")
-	b.WriteString(" " + m.renderViewTabs() + "\n\n")
-
-	inputWidth := m.width - 6
-	if inputWidth < 20 {
-		inputWidth = 20
-	}
 	inputBorder := styleInput
 	if m.cfg.VimMode && m.mode == modeNormal {
 		inputBorder = inputBorder.BorderForeground(colOverlay)
 	}
-	b.WriteString(inputBorder.Width(inputWidth).Render(m.input.View()) + "\n\n")
+	header.WriteString(inputBorder.Width(m.inputWidth()).Render(m.input.View()) + "\n\n")
 
+	footer := m.renderFooter()
+	footerLines := strings.Count(footer, "\n") + 1
+
+	var body strings.Builder
 	switch {
 	case m.pickingSparseDirs:
-		b.WriteString(m.renderSparseDirList() + "\n")
+		body.WriteString(m.renderSparseDirList() + "\n")
 	case m.forkingWorktree:
 		line := styleHints.Render(" creating new branch from " + m.forkBaseLabel())
 		if m.sparseCheckout {
 			line += " " + styleSessionActive.Render("[sparse]")
 		}
-		b.WriteString(line + "\n")
+		body.WriteString(line + "\n")
 	case m.creatingWorktree:
-		b.WriteString(m.renderBranchList() + "\n")
+		body.WriteString(m.renderBranchList() + "\n")
 	case m.cloningRepo:
-		b.WriteString(m.renderCloneForm() + "\n")
+		body.WriteString(m.renderCloneForm() + "\n")
 	case m.pickingPR:
-		b.WriteString(m.renderPRList() + "\n")
+		body.WriteString(m.renderPRList() + "\n")
 	case m.pickingAgent:
-		b.WriteString(m.renderAgentPicker() + "\n")
+		body.WriteString(m.renderAgentPicker() + "\n")
 	case m.activeView && len(m.filtered) == 0:
-		b.WriteString(styleHints.Render(" no active worktrees — tab: back to all workspaces") + "\n")
+		body.WriteString(styleHints.Render(" no active worktrees — tab: back to all workspaces") + "\n")
 	default:
-		start, end := m.visibleRange(m.listHeight())
+		start, end := m.visibleRange(m.listHeightForFooter(footerLines))
 		for i := start; i < end && i < len(m.filtered); i++ {
-			b.WriteString(m.renderItem(i) + "\n")
+			body.WriteString(m.renderItem(i) + "\n")
 		}
 	}
 
-	b.WriteString("\n")
+	headerStr := header.String()
+	bodyStr := body.String()
+	headerLines := strings.Count(headerStr, "\n")
+	bodyLines := strings.Count(bodyStr, "\n")
+
+	pad := 1
+	if m.height > 0 {
+		if remaining := m.height - headerLines - bodyLines - footerLines; remaining > pad {
+			pad = remaining
+		}
+	}
+
+	return headerStr + bodyStr + strings.Repeat("\n", pad) + footer
+}
+
+type keyHint struct {
+	key  string
+	desc string
+}
+
+func (m Model) renderFooter() string {
 	switch {
 	case m.err != nil:
-		b.WriteString(lipgloss.NewStyle().Foreground(colRed).Render("  error: "+m.err.Error()) + "\n")
+		return lipgloss.NewStyle().Foreground(colRed).Render("  error: " + m.err.Error())
 	case m.busyStatus != "":
 		frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
-		b.WriteString(" " + styleSpinner.Render(frame) + styleHints.Render(m.busyStatus))
-	case m.pickingSparseDirs:
-		n := len(m.sparseDirsSelected)
-		action := "full checkout"
-		if n > 0 {
-			action = fmt.Sprintf("sparse checkout (%d)", n)
-		}
-		b.WriteString(styleHints.Render("space/tab: toggle  enter: " + action + "  esc: cancel"))
-	case m.forkingWorktree:
-		b.WriteString(styleHints.Render("enter: fork from " + m.forkBaseLabel() + "  ctrl+s: sparse [" + m.sparseToggleLabel() + "]  esc: cancel"))
-	case m.creatingWorktree:
-		b.WriteString(styleHints.Render("enter: checkout  ctrl+f: fork from selected  ctrl+s: sparse [" + m.sparseToggleLabel() + "]  tab: " + m.branchSourceLabel() + "  esc: cancel"))
-	case m.cloningRepo:
-		b.WriteString(styleHints.Render("enter: clone  tab: toggle monorepo  esc: cancel"))
+		return " " + styleSpinner.Render(frame) + styleHints.Render(m.busyStatus)
 	case m.confirmingDelete:
-		b.WriteString(m.renderDeleteConfirm())
-	case m.pickingPR:
-		b.WriteString(styleHints.Render("enter: checkout PR  esc: cancel"))
-	case m.pickingAgent:
-		b.WriteString(styleHints.Render("enter: launch agent  j/k: move  esc: cancel"))
-	case m.cfg.VimMode && m.mode == modeVisual:
-		b.WriteString(lipgloss.NewStyle().Foreground(colMauve).Bold(true).Render(" VISUAL ") +
-			styleHints.Render(" j/k gg/G ^d/^u: extend  d: delete selected  ^f: fetch selected  esc/V: cancel"))
-	case m.cfg.VimMode && m.mode == modeNormal:
-		b.WriteString(lipgloss.NewStyle().Foreground(colBlue).Bold(true).Render(" NORMAL ") +
-			styleHints.Render(" i//: search  j/k gg/G ^d/^u: move  enter/l: open  h: collapse  V: visual  dd: delete  tab: active view  ^a: launch agent  ^t/^g/^f/^i/^x/^r/^p: worktree/clone/fetch/import/delete/review/prune  q: quit"))
-	case m.cfg.VimMode:
-		b.WriteString(lipgloss.NewStyle().Foreground(colGreen).Bold(true).Render(" INSERT ") +
-			styleHints.Render(" esc: normal mode  enter: open  tab: active view  ↑↓: navigate  ^a: launch agent  ^t/^g/^f/^i/^x/^r/^p: worktree/clone/fetch/import/delete/review/prune"))
-	default:
-		b.WriteString(styleHints.Render("enter: open  tab: active view  ctrl+t: new worktree  ctrl+g: clone repo  ctrl+f: fetch  ctrl+i: import review  ctrl+x: delete worktree  ctrl+r: review PRs  ctrl+p: prune merged  ctrl+a: launch agent  ↑↓: navigate  esc/ctrl+c: quit"))
+		return m.renderDeleteConfirm()
 	}
 
-	return b.String()
+	badge, badgeColor, hints := m.footerHints()
+	return renderHintBox(badge, badgeColor, hints, m.inputWidth())
+}
+
+func (m Model) footerHints() (string, lipgloss.Color, []keyHint) {
+	switch {
+	case m.pickingSparseDirs:
+		action := "full checkout"
+		if n := len(m.sparseDirsSelected); n > 0 {
+			action = fmt.Sprintf("sparse checkout (%d)", n)
+		}
+		return "", "", []keyHint{
+			{"space/tab", "toggle"},
+			{"enter", action},
+			{"esc", "cancel"},
+		}
+	case m.forkingWorktree:
+		return "", "", []keyHint{
+			{"enter", "fork from " + m.forkBaseLabel()},
+			{"^s", "sparse [" + m.sparseToggleLabel() + "]"},
+			{"esc", "cancel"},
+		}
+	case m.creatingWorktree:
+		return "", "", []keyHint{
+			{"enter", "checkout"},
+			{"^f", "fork from selected"},
+			{"^s", "sparse [" + m.sparseToggleLabel() + "]"},
+			{"tab", m.branchSourceLabel()},
+			{"esc", "cancel"},
+		}
+	case m.cloningRepo:
+		return "", "", []keyHint{
+			{"enter", "clone"},
+			{"tab", "toggle monorepo"},
+			{"esc", "cancel"},
+		}
+	case m.pickingPR:
+		return "", "", []keyHint{
+			{"enter", "checkout PR"},
+			{"esc", "cancel"},
+		}
+	case m.pickingAgent:
+		return "", "", []keyHint{
+			{"enter", "launch agent"},
+			{"j/k", "move"},
+			{"esc", "cancel"},
+		}
+	case m.cfg.VimMode && m.mode == modeVisual:
+		return "VISUAL", colMauve, []keyHint{
+			{"j/k", "extend"},
+			{"gg/G", "top/bottom"},
+			{"^d/^u", "half page"},
+			{"d", "delete selected"},
+			{"^f", "fetch selected"},
+			{"esc/V", "cancel"},
+		}
+	}
+
+	tabDesc := "active view"
+	if m.activeView {
+		tabDesc = "all view"
+	}
+
+	if m.cfg.VimMode && m.mode == modeNormal {
+		if m.activeView {
+			return "NORMAL", colBlue, []keyHint{
+				{"i /", "search"},
+				{"j/k", "move"},
+				{"gg/G", "top/bottom"},
+				{"^d/^u", "half page"},
+				{"enter/l", "open"},
+				{"tab", tabDesc},
+				{"V", "visual"},
+				{"q", "quit"},
+				{"^t", "new worktree"},
+				{"^g", "clone repo"},
+				{"^f", "fetch"},
+				{"dd/^x", "delete"},
+				{"^r", "review PRs"},
+				{"^i", "import review"},
+				{"^p", "prune merged"},
+				{"^a", "launch agent"},
+			}
+		}
+		return "NORMAL", colBlue, []keyHint{
+			{"i /", "search"},
+			{"j/k", "move"},
+			{"gg/G", "top/bottom"},
+			{"^d/^u", "half page"},
+			{"enter/l", "open/expand"},
+			{"h", "collapse"},
+			{"tab", tabDesc},
+			{"V", "visual"},
+			{"^t", "new worktree"},
+			{"^g", "clone repo"},
+			{"^f", "fetch"},
+			{"dd/^x", "delete"},
+			{"^r", "review PRs"},
+			{"^i", "import review"},
+			{"^p", "prune merged"},
+			{"q", "quit"},
+		}
+	}
+
+	if m.cfg.VimMode {
+		hints := []keyHint{
+			{"esc", "normal mode"},
+			{"enter", "open"},
+			{"↑/↓", "navigate"},
+			{"tab", tabDesc},
+			{"^t", "new worktree"},
+			{"^g", "clone repo"},
+			{"^f", "fetch"},
+			{"^x", "delete"},
+			{"^r", "review PRs"},
+			{"^i", "import review"},
+			{"^p", "prune merged"},
+		}
+		if m.activeView {
+			hints = append(hints, keyHint{"^a", "launch agent"})
+		}
+		return "INSERT", colGreen, hints
+	}
+
+	hints := []keyHint{
+		{"enter", "open"},
+		{"↑/↓", "navigate"},
+		{"tab", tabDesc},
+		{"esc/^c", "quit"},
+		{"^t", "new worktree"},
+		{"^g", "clone repo"},
+		{"^f", "fetch"},
+		{"^x", "delete"},
+		{"^r", "review PRs"},
+		{"^i", "import review"},
+		{"^p", "prune merged"},
+	}
+	if m.activeView {
+		hints = append(hints, keyHint{"^a", "launch agent"})
+	}
+	return "", "", hints
+}
+
+func renderHintBox(badge string, badgeColor lipgloss.Color, hints []keyHint, innerWidth int) string {
+	if innerWidth < 12 {
+		innerWidth = 12
+	}
+	contentWidth := innerWidth - 2 // 1 space padding on each side
+
+	var top string
+	if badge != "" {
+		badgeStr := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Render(badge)
+		fill := innerWidth - 3 - lipgloss.Width(badge)
+		if fill < 0 {
+			fill = 0
+		}
+		top = styleHintBorder.Render("╭─ ") + badgeStr + styleHintBorder.Render(" "+strings.Repeat("─", fill)+"╮")
+	} else {
+		top = styleHintBorder.Render("╭" + strings.Repeat("─", innerWidth) + "╮")
+	}
+	bottom := styleHintBorder.Render("╰" + strings.Repeat("─", innerWidth) + "╯")
+
+	const (
+		keyDescGap = 2
+		colGap     = 3
+		maxCols    = 4
+	)
+
+	cols, rows := 1, len(hints)
+	var keyW, descW []int
+
+	limit := maxCols
+	if len(hints) < limit {
+		limit = len(hints)
+	}
+	for c := limit; c >= 1; c-- {
+		r := (len(hints) + c - 1) / c
+		if (c-1)*r >= len(hints) {
+			continue
+		}
+		kw := make([]int, c)
+		dw := make([]int, c)
+		for col := 0; col < c; col++ {
+			for row := 0; row < r; row++ {
+				idx := col*r + row
+				if idx >= len(hints) {
+					break
+				}
+				if w := lipgloss.Width(hints[idx].key); w > kw[col] {
+					kw[col] = w
+				}
+				if w := lipgloss.Width(hints[idx].desc); w > dw[col] {
+					dw[col] = w
+				}
+			}
+		}
+		total := (c - 1) * colGap
+		for col := 0; col < c; col++ {
+			total += kw[col] + keyDescGap + dw[col]
+		}
+		if total <= contentWidth || c == 1 {
+			cols, rows = c, r
+			keyW, descW = kw, dw
+			break
+		}
+	}
+
+	leftEdge := styleHintBorder.Render("│") + " "
+	rightEdge := " " + styleHintBorder.Render("│")
+
+	lines := make([]string, 0, rows+2)
+	lines = append(lines, top)
+	for r := 0; r < rows; r++ {
+		var row strings.Builder
+		rowWidth := 0
+		for c := 0; c < cols; c++ {
+			idx := c*rows + r
+			if idx >= len(hints) {
+				break
+			}
+			if c > 0 {
+				row.WriteString(strings.Repeat(" ", colGap))
+				rowWidth += colGap
+			}
+			h := hints[idx]
+			k := padRight(h.key, keyW[c])
+			d := h.desc
+			if cols == 1 && keyW[0]+keyDescGap+lipgloss.Width(d) > contentWidth {
+				maxDesc := contentWidth - keyW[0] - keyDescGap
+				if maxDesc < 1 {
+					d = ""
+				} else {
+					d = truncateString(d, maxDesc)
+				}
+			} else if c < cols-1 {
+				d = padRight(d, descW[c])
+			}
+			cell := styleHintKey.Render(k) + strings.Repeat(" ", keyDescGap) + styleHintDesc.Render(d)
+			row.WriteString(cell)
+			rowWidth += lipgloss.Width(k) + keyDescGap + lipgloss.Width(d)
+		}
+		if pad := contentWidth - rowWidth; pad > 0 {
+			row.WriteString(strings.Repeat(" ", pad))
+		}
+		lines = append(lines, leftEdge+row.String()+rightEdge)
+	}
+	lines = append(lines, bottom)
+	return strings.Join(lines, "\n")
+}
+
+func padRight(s string, width int) string {
+	pad := width - lipgloss.Width(s)
+	if pad <= 0 {
+		return s
+	}
+	return s + strings.Repeat(" ", pad)
 }
 
 // renderViewTabs renders the "active"/"all" tab strip that tab toggles
@@ -930,7 +1184,12 @@ func (m Model) renderViewTabs() string {
 // listHeight returns the number of item rows that fit in the terminal,
 // matching the layout accounting used by View.
 func (m Model) listHeight() int {
-	h := m.height - 10
+	footerLines := strings.Count(m.renderFooter(), "\n") + 1
+	return m.listHeightForFooter(footerLines)
+}
+
+func (m Model) listHeightForFooter(footerLines int) int {
+	h := m.height - 8 - footerLines
 	if h < 1 {
 		h = 1
 	}
