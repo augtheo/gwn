@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +45,11 @@ type reviewImportedMsg struct {
 type branchListMsg struct {
 	repoPath string
 	branches []scanner.BranchInfo
+	err      error
+}
+type sparseDirsMsg struct {
+	repoPath string
+	dirs     []string
 	err      error
 }
 
@@ -129,15 +135,24 @@ type Model struct {
 	pendingCount int  // numeric prefix accumulated so far, e.g. "5" in "5j"
 	visualAnchor int  // row index where visual mode ("V") was entered
 
-	creatingWorktree bool
-	createRepoPath   string
-	forkingWorktree  bool
-	forkBase         scanner.BranchInfo
-	branchAll        []scanner.BranchInfo
-	branchFiltered   []scanner.BranchInfo
-	branchCursor     int
-	branchLoading    bool
-	branchSource     branchSourceFilter
+	creatingWorktree   bool
+	createRepoPath     string
+	forkingWorktree    bool
+	forkBase           scanner.BranchInfo
+	branchAll          []scanner.BranchInfo
+	branchFiltered     []scanner.BranchInfo
+	branchCursor       int
+	branchLoading      bool
+	branchSource       branchSourceFilter
+	sparseCheckout     bool
+	pickingSparseDirs  bool
+	sparseBranch       string
+	sparseFork         bool
+	sparseDirsAll      []string
+	sparseDirsFiltered []string
+	sparseDirsSelected map[string]bool
+	sparseDirsCursor   int
+	sparseDirsLoading  bool
 
 	cloningRepo   bool
 	cloneMonorepo bool
@@ -252,10 +267,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		m.err = nil
+		if m.pickingSparseDirs {
+			if m.cfg.VimMode && m.mode == modeNormal {
+				return m.updatePickSparseDirsNormal(msg)
+			}
+			return m.updatePickSparseDirsInsert(msg)
+		}
+
 		if m.forkingWorktree {
 			switch msg.String() {
 			case "esc", "ctrl+c":
 				m.cancelCreateWorktree()
+				return m, nil
+			case "ctrl+s":
+				m.sparseCheckout = !m.sparseCheckout
 				return m, nil
 			case "enter":
 				branch := strings.TrimSpace(m.input.Value())
@@ -265,8 +290,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				repoPath := m.createRepoPath
 				base := m.forkBase
 				baseLabel := m.forkBaseLabel()
+				if m.sparseCheckout {
+					return m, m.beginSparseDirPicker(repoPath, branch, true, base)
+				}
 				m.cancelCreateWorktree()
-				return m, m.startBusy(fmt.Sprintf("creating %s from %s...", branch, baseLabel), m.createWorktreeFrom(repoPath, branch, base))
+				return m, m.startBusy(fmt.Sprintf("creating %s from %s...", branch, baseLabel), m.createWorktreeFrom(repoPath, branch, base, nil))
 			default:
 				var cmd tea.Cmd
 				m.input, cmd = m.input.Update(msg)
@@ -431,6 +459,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.err = nil
 		m.branchAll = msg.branches
 		m.refilterBranches()
+		return m, nil
+
+	case sparseDirsMsg:
+		if !m.pickingSparseDirs || m.createRepoPath != msg.repoPath {
+			return m, nil
+		}
+		m.sparseDirsLoading = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		m.err = nil
+		m.sparseDirsAll = msg.dirs
+		m.refilterSparseDirs()
 		return m, nil
 
 	case bulkDeletedMsg:
@@ -797,8 +839,14 @@ func (m Model) View() string {
 	b.WriteString(inputBorder.Width(inputWidth).Render(m.input.View()) + "\n\n")
 
 	switch {
+	case m.pickingSparseDirs:
+		b.WriteString(m.renderSparseDirList() + "\n")
 	case m.forkingWorktree:
-		b.WriteString(styleHints.Render(" creating new branch from "+m.forkBaseLabel()) + "\n")
+		line := styleHints.Render(" creating new branch from " + m.forkBaseLabel())
+		if m.sparseCheckout {
+			line += " " + styleSessionActive.Render("[sparse]")
+		}
+		b.WriteString(line + "\n")
 	case m.creatingWorktree:
 		b.WriteString(m.renderBranchList() + "\n")
 	case m.cloningRepo:
@@ -823,10 +871,17 @@ func (m Model) View() string {
 	case m.busyStatus != "":
 		frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
 		b.WriteString(" " + styleSpinner.Render(frame) + styleHints.Render(m.busyStatus))
+	case m.pickingSparseDirs:
+		n := len(m.sparseDirsSelected)
+		action := "full checkout"
+		if n > 0 {
+			action = fmt.Sprintf("sparse checkout (%d)", n)
+		}
+		b.WriteString(styleHints.Render("space/tab: toggle  enter: " + action + "  esc: cancel"))
 	case m.forkingWorktree:
-		b.WriteString(styleHints.Render("enter: fork from " + m.forkBaseLabel() + "  esc: cancel"))
+		b.WriteString(styleHints.Render("enter: fork from " + m.forkBaseLabel() + "  ctrl+s: sparse [" + m.sparseToggleLabel() + "]  esc: cancel"))
 	case m.creatingWorktree:
-		b.WriteString(styleHints.Render("enter: checkout  ctrl+b: branch from selected  tab: " + m.branchSourceLabel() + "  esc: cancel"))
+		b.WriteString(styleHints.Render("enter: checkout  ctrl+f: fork from selected  ctrl+s: sparse [" + m.sparseToggleLabel() + "]  tab: " + m.branchSourceLabel() + "  esc: cancel"))
 	case m.cloningRepo:
 		b.WriteString(styleHints.Render("enter: clone  tab: toggle monorepo  esc: cancel"))
 	case m.confirmingDelete:
@@ -1286,7 +1341,11 @@ func (m Model) renderBranchList() string {
 	}
 
 	var b strings.Builder
-	b.WriteString(styleHints.Render(" branches: "+m.branchSourceLabel()) + "\n")
+	header := styleHints.Render(" branches: " + m.branchSourceLabel())
+	if m.sparseCheckout {
+		header += " " + styleSessionActive.Render("[sparse]")
+	}
+	b.WriteString(header + "\n")
 	for i := start; i < end; i++ {
 		branch := m.branchFiltered[i]
 		body := " " + branch.Name
@@ -1447,6 +1506,15 @@ func (m *Model) startCreateWorktree() tea.Cmd {
 func (m *Model) beginWorktreePrompt(repoPath, repoName, prefill string) {
 	m.creatingWorktree = true
 	m.forkingWorktree = false
+	m.pickingSparseDirs = false
+	m.sparseCheckout = false
+	m.sparseBranch = ""
+	m.sparseFork = false
+	m.sparseDirsAll = nil
+	m.sparseDirsFiltered = nil
+	m.sparseDirsSelected = nil
+	m.sparseDirsCursor = 0
+	m.sparseDirsLoading = false
 	m.createRepoPath = repoPath
 	m.forkBase = scanner.BranchInfo{}
 	m.err = nil
@@ -1464,6 +1532,15 @@ func (m *Model) beginWorktreePrompt(repoPath, repoName, prefill string) {
 func (m *Model) cancelCreateWorktree() {
 	m.creatingWorktree = false
 	m.forkingWorktree = false
+	m.pickingSparseDirs = false
+	m.sparseCheckout = false
+	m.sparseBranch = ""
+	m.sparseFork = false
+	m.sparseDirsAll = nil
+	m.sparseDirsFiltered = nil
+	m.sparseDirsSelected = nil
+	m.sparseDirsCursor = 0
+	m.sparseDirsLoading = false
 	m.createRepoPath = ""
 	m.forkBase = scanner.BranchInfo{}
 	m.branchAll = nil
@@ -1493,16 +1570,16 @@ func (m *Model) restoreFocusForMode() {
 	}
 }
 
-func (m Model) createWorktree(repoPath, branch string) tea.Cmd {
+func (m Model) createWorktree(repoPath, branch string, sparsePaths []string) tea.Cmd {
 	return func() tea.Msg {
-		wtPath, err := scanner.AddWorktree(repoPath, branch)
+		wtPath, err := scanner.AddWorktree(repoPath, branch, scanner.WorktreeOptions{SparsePaths: sparsePaths})
 		return worktreeCreatedMsg{repoPath: repoPath, worktreePath: wtPath, branch: branch, err: err}
 	}
 }
 
-func (m Model) createWorktreeFrom(repoPath, branch string, base scanner.BranchInfo) tea.Cmd {
+func (m Model) createWorktreeFrom(repoPath, branch string, base scanner.BranchInfo, sparsePaths []string) tea.Cmd {
 	return func() tea.Msg {
-		wtPath, err := scanner.AddWorktreeFrom(repoPath, branch, base.Name, base.Remote)
+		wtPath, err := scanner.AddWorktreeFrom(repoPath, branch, base.Name, base.Remote, scanner.WorktreeOptions{SparsePaths: sparsePaths})
 		return worktreeCreatedMsg{repoPath: repoPath, worktreePath: wtPath, branch: branch, err: err}
 	}
 }
@@ -1513,6 +1590,240 @@ func (m Model) loadBranches(repoPath string) tea.Cmd {
 		return branchListMsg{repoPath: repoPath, branches: branches, err: err}
 	}
 	return tea.Batch(load, spinnerTick())
+}
+
+func (m Model) loadSparseDirs(repoPath, ref string) tea.Cmd {
+	load := func() tea.Msg {
+		dirs, err := scanner.ListDirs(repoPath, ref)
+		return sparseDirsMsg{repoPath: repoPath, dirs: dirs, err: err}
+	}
+	return tea.Batch(load, spinnerTick())
+}
+
+func (m *Model) beginSparseDirPicker(repoPath, branch string, isFork bool, forkBase scanner.BranchInfo) tea.Cmd {
+	m.creatingWorktree = false
+	m.forkingWorktree = false
+	m.pickingSparseDirs = true
+	m.createRepoPath = repoPath
+	m.sparseBranch = branch
+	m.sparseFork = isFork
+	m.forkBase = forkBase
+	m.sparseDirsAll = nil
+	m.sparseDirsFiltered = nil
+	m.sparseDirsSelected = make(map[string]bool)
+	m.sparseDirsCursor = 0
+	m.sparseDirsLoading = true
+	m.spinnerFrame = 0
+	m.err = nil
+	m.input.SetValue("")
+	m.input.Placeholder = "filter directories for sparse checkout..."
+	m.restoreFocusForMode()
+
+	ref := branch
+	if isFork {
+		ref = forkBase.Name
+		if forkBase.Remote {
+			ref = "origin/" + forkBase.Name
+		}
+	}
+	return m.loadSparseDirs(repoPath, ref)
+}
+
+func (m Model) sparseToggleLabel() string {
+	if m.sparseCheckout {
+		return "on"
+	}
+	return "off"
+}
+
+func (m Model) updatePickSparseDirsNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "ctrl+c", "q":
+		m.cancelCreateWorktree()
+		return m, nil
+	case "i", "a":
+		m.mode = modeInsert
+		m.input.CursorEnd()
+		return m, m.input.Focus()
+	case "/":
+		m.input.SetValue("")
+		m.refilterSparseDirs()
+		m.mode = modeInsert
+		return m, m.input.Focus()
+	case " ", "tab":
+		m.toggleSparseDirSelection()
+		return m, nil
+	case "enter":
+		return m.confirmPickSparseDirs()
+	case "j", "down", "ctrl+j":
+		m.moveSparseDirCursor(1)
+		return m, nil
+	case "k", "up", "ctrl+p", "ctrl+k":
+		m.moveSparseDirCursor(-1)
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) updatePickSparseDirsInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		if m.cfg.VimMode {
+			m.mode = modeNormal
+			m.input.Blur()
+			return m, nil
+		}
+		m.cancelCreateWorktree()
+		return m, nil
+	case "ctrl+c":
+		m.cancelCreateWorktree()
+		return m, nil
+	case " ", "tab":
+		m.toggleSparseDirSelection()
+		return m, nil
+	case "enter":
+		return m.confirmPickSparseDirs()
+	case "up", "ctrl+p":
+		m.moveSparseDirCursor(-1)
+		return m, nil
+	case "down", "ctrl+n", "ctrl+j":
+		m.moveSparseDirCursor(1)
+		return m, nil
+	default:
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		m.refilterSparseDirs()
+		return m, cmd
+	}
+}
+
+func (m *Model) toggleSparseDirSelection() {
+	if len(m.sparseDirsFiltered) == 0 || m.sparseDirsCursor >= len(m.sparseDirsFiltered) {
+		return
+	}
+	dir := m.sparseDirsFiltered[m.sparseDirsCursor]
+	if m.sparseDirsSelected[dir] {
+		delete(m.sparseDirsSelected, dir)
+	} else {
+		m.sparseDirsSelected[dir] = true
+	}
+}
+
+func (m *Model) moveSparseDirCursor(delta int) {
+	if len(m.sparseDirsFiltered) == 0 {
+		return
+	}
+	m.sparseDirsCursor += delta
+	if m.sparseDirsCursor < 0 {
+		m.sparseDirsCursor = 0
+	}
+	if m.sparseDirsCursor > len(m.sparseDirsFiltered)-1 {
+		m.sparseDirsCursor = len(m.sparseDirsFiltered) - 1
+	}
+}
+
+func (m *Model) refilterSparseDirs() {
+	query := strings.TrimSpace(m.input.Value())
+	if query == "" {
+		m.sparseDirsFiltered = m.sparseDirsAll
+		if m.sparseDirsCursor >= len(m.sparseDirsFiltered) {
+			m.sparseDirsCursor = 0
+		}
+		return
+	}
+	matches := fuzzy.Find(query, m.sparseDirsAll)
+	filtered := make([]string, 0, len(matches))
+	for _, match := range matches {
+		filtered = append(filtered, m.sparseDirsAll[match.Index])
+	}
+	m.sparseDirsFiltered = filtered
+	if m.sparseDirsCursor >= len(m.sparseDirsFiltered) {
+		m.sparseDirsCursor = 0
+	}
+}
+
+func (m Model) selectedSparseDirs() []string {
+	dirs := make([]string, 0, len(m.sparseDirsSelected))
+	for dir := range m.sparseDirsSelected {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	return dirs
+}
+
+func (m Model) confirmPickSparseDirs() (tea.Model, tea.Cmd) {
+	repoPath := m.createRepoPath
+	branch := m.sparseBranch
+	isFork := m.sparseFork
+	base := m.forkBase
+	baseLabel := m.forkBaseLabel()
+	paths := m.selectedSparseDirs()
+	m.cancelCreateWorktree()
+
+	if isFork {
+		return m, m.startBusy(fmt.Sprintf("creating %s from %s...", branch, baseLabel), m.createWorktreeFrom(repoPath, branch, base, paths))
+	}
+	return m, m.startBusy(fmt.Sprintf("creating worktree %s...", branch), m.createWorktree(repoPath, branch, paths))
+}
+
+func (m Model) renderSparseDirList() string {
+	if m.sparseDirsLoading && len(m.sparseDirsAll) == 0 {
+		return styleHints.Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " loading directories...")
+	}
+	if len(m.sparseDirsFiltered) == 0 {
+		if len(m.sparseDirsAll) == 0 {
+			return styleHints.Render(" no directories found — enter for full checkout")
+		}
+		return styleHints.Render(" no matching directories")
+	}
+
+	height := m.listHeight() - 1
+	if height < 1 {
+		height = 1
+	}
+	start, end := 0, len(m.sparseDirsFiltered)
+	if end > height {
+		start = m.sparseDirsCursor - height/2
+		if start < 0 {
+			start = 0
+		}
+		end = start + height
+		if end > len(m.sparseDirsFiltered) {
+			end = len(m.sparseDirsFiltered)
+			start = end - height
+			if start < 0 {
+				start = 0
+			}
+		}
+	}
+
+	var b strings.Builder
+	selected := m.selectedSparseDirs()
+	header := fmt.Sprintf(" sparse dirs for %s: ", m.sparseBranch)
+	if len(selected) == 0 {
+		header += "none (enter = full checkout)"
+	} else {
+		summary := strings.Join(selected, ", ")
+		if len(summary) > 60 {
+			summary = summary[:57] + "..."
+		}
+		header += fmt.Sprintf("%d selected (%s)", len(selected), summary)
+	}
+	b.WriteString(styleHints.Render(header) + "\n")
+
+	for i := start; i < end; i++ {
+		dir := m.sparseDirsFiltered[i]
+		box := styleDim.Render("[ ]")
+		if m.sparseDirsSelected[dir] {
+			box = styleSessionActive.Render("[x]")
+		}
+		if i == m.sparseDirsCursor {
+			b.WriteString(" " + box + styleSelected.Render(" "+dir) + "\n")
+		} else {
+			b.WriteString(" " + box + styleNormal.Render(" "+dir) + "\n")
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func (m Model) updatePickBranchNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1531,8 +1842,10 @@ func (m Model) updatePickBranchNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.input.Focus()
 	case "enter":
 		return m.confirmPickBranch()
-	case "ctrl+b":
-		m.startForkSelectedBranch()
+	case "ctrl+f":
+		return m, m.startForkSelectedBranch()
+	case "ctrl+s":
+		m.sparseCheckout = !m.sparseCheckout
 		return m, nil
 	case "tab":
 		m.toggleBranchSource()
@@ -1562,8 +1875,10 @@ func (m Model) updatePickBranchInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "enter":
 		return m.confirmPickBranch()
-	case "ctrl+b":
-		m.startForkSelectedBranch()
+	case "ctrl+f":
+		return m, m.startForkSelectedBranch()
+	case "ctrl+s":
+		m.sparseCheckout = !m.sparseCheckout
 		return m, nil
 	case "tab":
 		m.toggleBranchSource()
@@ -1587,7 +1902,7 @@ func (m Model) confirmPickBranch() (tea.Model, tea.Cmd) {
 	if len(m.branchFiltered) > 0 {
 		selected := m.branchFiltered[m.branchCursor]
 		if selected.CheckedOut {
-			m.err = fmt.Errorf("%s is already checked out; use ctrl+b to branch from it", selected.Name)
+			m.err = fmt.Errorf("%s is already checked out; use ctrl+f to fork from it", selected.Name)
 			return m, nil
 		}
 		branch = selected.Name
@@ -1596,8 +1911,11 @@ func (m Model) confirmPickBranch() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	repoPath := m.createRepoPath
+	if m.sparseCheckout {
+		return m, m.beginSparseDirPicker(repoPath, branch, false, scanner.BranchInfo{})
+	}
 	m.cancelCreateWorktree()
-	return m, m.startBusy(fmt.Sprintf("creating worktree %s...", branch), m.createWorktree(repoPath, branch))
+	return m, m.startBusy(fmt.Sprintf("creating worktree %s...", branch), m.createWorktree(repoPath, branch, nil))
 }
 
 func (m *Model) startBusy(label string, cmd tea.Cmd) tea.Cmd {
@@ -1608,7 +1926,7 @@ func (m *Model) startBusy(label string, cmd tea.Cmd) tea.Cmd {
 
 func (m Model) anyLoaderActive() bool {
 	return len(m.fetchingPaths) > 0 || m.prLoading || m.branchLoading ||
-		m.importingReview || m.busyStatus != ""
+		m.sparseDirsLoading || m.importingReview || m.busyStatus != ""
 }
 
 func deleteBusyLabel(targets []deleteTarget) string {
@@ -1618,9 +1936,9 @@ func deleteBusyLabel(targets []deleteTarget) string {
 	return fmt.Sprintf("deleting %d items...", len(targets))
 }
 
-func (m *Model) startForkSelectedBranch() {
+func (m *Model) startForkSelectedBranch() tea.Cmd {
 	if len(m.branchFiltered) == 0 {
-		return
+		return nil
 	}
 	base := m.branchFiltered[m.branchCursor]
 	prefill := m.cfg.BranchPrefixFor(m.createRepoPath)
@@ -1630,11 +1948,12 @@ func (m *Model) startForkSelectedBranch() {
 	m.forkBase = base
 	m.forkingWorktree = true
 	m.creatingWorktree = false
+	m.mode = modeInsert
 	m.err = nil
 	m.input.SetValue(prefill)
 	m.input.CursorEnd()
 	m.input.Placeholder = "new branch from " + m.forkBaseLabel() + "..."
-	m.input.Focus()
+	return m.input.Focus()
 }
 
 func (m Model) forkBaseLabel() string {

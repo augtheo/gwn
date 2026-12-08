@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -201,6 +202,44 @@ func bareGitDir(path string) (string, bool) {
 	return dir, true
 }
 
+type WorktreeOptions struct {
+	SparsePaths []string
+}
+
+func cleanSparsePaths(paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		p = strings.Trim(p, "/")
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func applySparseCheckout(gitDir, dest string, paths []string) error {
+	cleanup := func() {
+		_ = exec.Command("git", "-C", dest, "fsmonitor--daemon", "stop").Run()
+		_ = exec.Command("git", "-C", gitDir, "worktree", "remove", "--force", dest).Run()
+	}
+
+	if out, err := exec.Command("git", "-C", dest, "sparse-checkout", "init", "--cone", "--sparse-index").CombinedOutput(); err != nil {
+		cleanup()
+		return fmt.Errorf("git sparse-checkout init: %s", cleanGitOutput(out, err))
+	}
+	setArgs := append([]string{"-C", dest, "sparse-checkout", "set", "--"}, paths...)
+	if out, err := exec.Command("git", setArgs...).CombinedOutput(); err != nil {
+		cleanup()
+		return fmt.Errorf("git sparse-checkout set: %s", cleanGitOutput(out, err))
+	}
+	if out, err := exec.Command("git", "-C", dest, "checkout").CombinedOutput(); err != nil {
+		cleanup()
+		return fmt.Errorf("git checkout: %s", cleanGitOutput(out, err))
+	}
+	return nil
+}
+
 // AddWorktree creates a new git worktree for branch under repoPath. If branch
 // already exists locally, it's checked out as-is. Else if it exists on the
 // "origin" remote (already fetched — this never touches the network), a new
@@ -213,7 +252,7 @@ func bareGitDir(path string) (string, bool) {
 // PR reviewed earlier via CheckoutPR), AddWorktree is idempotent and just
 // returns its path rather than erroring — this lets callers like Ctrl+R and
 // `gwn review` reattach instead of failing on repeat invocations.
-func AddWorktree(repoPath, branch string) (string, error) {
+func AddWorktree(repoPath, branch string, opts WorktreeOptions) (string, error) {
 	branch = strings.TrimSpace(branch)
 	if branch == "" {
 		return "", fmt.Errorf("branch name required")
@@ -230,19 +269,34 @@ func AddWorktree(repoPath, branch string) (string, error) {
 		return "", fmt.Errorf("%s already exists", dest)
 	}
 
-	var args []string
+	sparsePaths := cleanSparsePaths(opts.SparsePaths)
+	if len(sparsePaths) > 0 {
+		if err := ensureWorktreeConfig(repoPath); err != nil {
+			return "", err
+		}
+	}
+
+	args := []string{"-C", gitDir, "worktree", "add"}
+	if len(sparsePaths) > 0 {
+		args = append(args, "--no-checkout")
+	}
 	switch {
 	case refExists(gitDir, "refs/heads/"+branch):
-		args = []string{"-C", gitDir, "worktree", "add", dest, branch}
+		args = append(args, dest, branch)
 	case refExists(gitDir, "refs/remotes/origin/"+branch):
-		args = []string{"-C", gitDir, "worktree", "add", "--track", "-b", branch, dest, "origin/" + branch}
+		args = append(args, "--track", "-b", branch, dest, "origin/"+branch)
 	default:
-		args = []string{"-C", gitDir, "worktree", "add", "-b", branch, dest}
+		args = append(args, "-b", branch, dest)
 	}
 
 	out, err := exec.Command("git", args...).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git worktree add: %s", cleanGitOutput(out, err))
+	}
+	if len(sparsePaths) > 0 {
+		if err := applySparseCheckout(gitDir, dest, sparsePaths); err != nil {
+			return "", err
+		}
 	}
 	return dest, nil
 }
@@ -250,7 +304,7 @@ func AddWorktree(repoPath, branch string) (string, error) {
 // AddWorktreeFrom creates newBranch as a new local branch starting at baseBranch
 // and checks it out in a new worktree. baseRemote selects origin/baseBranch as
 // the start point; the new branch itself is local and does not track the base.
-func AddWorktreeFrom(repoPath, newBranch, baseBranch string, baseRemote bool) (string, error) {
+func AddWorktreeFrom(repoPath, newBranch, baseBranch string, baseRemote bool, opts WorktreeOptions) (string, error) {
 	newBranch = strings.TrimSpace(newBranch)
 	baseBranch = strings.TrimSpace(baseBranch)
 	if newBranch == "" {
@@ -270,15 +324,83 @@ func AddWorktreeFrom(repoPath, newBranch, baseBranch string, baseRemote bool) (s
 		return "", fmt.Errorf("%s already exists", dest)
 	}
 
+	sparsePaths := cleanSparsePaths(opts.SparsePaths)
+	if len(sparsePaths) > 0 {
+		if err := ensureWorktreeConfig(repoPath); err != nil {
+			return "", err
+		}
+	}
+
 	baseRef := baseBranch
 	if baseRemote {
 		baseRef = "origin/" + baseBranch
 	}
-	out, err := exec.Command("git", "-C", gitDir, "worktree", "add", "-b", newBranch, dest, baseRef).CombinedOutput()
+	args := []string{"-C", gitDir, "worktree", "add"}
+	if len(sparsePaths) > 0 {
+		args = append(args, "--no-checkout")
+	}
+	args = append(args, "-b", newBranch, dest, baseRef)
+	out, err := exec.Command("git", args...).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git worktree add: %s", cleanGitOutput(out, err))
 	}
+	if len(sparsePaths) > 0 {
+		if err := applySparseCheckout(gitDir, dest, sparsePaths); err != nil {
+			return "", err
+		}
+	}
 	return dest, nil
+}
+
+// ListDirs lists directories in ref directly from the git tree (no checkout or
+// blob download, so it works on bare and blobless partial clones). Results are
+// ordered shallowest-first, then alphabetically.
+func ListDirs(repoPath, ref string) ([]string, error) {
+	gitDir := repoPath
+	if dir, ok := bareGitDir(repoPath); ok {
+		gitDir = dir
+	}
+
+	resolved := resolveTreeRef(gitDir, ref)
+	out, err := exec.Command("git", "-C", gitDir, "ls-tree", "-z", "-r", "-d", "--name-only", resolved).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("git ls-tree %s: %s", resolved, cleanGitOutput(out, err))
+	}
+
+	var dirs []string
+	for _, raw := range bytes.Split(out, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		dirs = append(dirs, string(raw))
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		di, dj := strings.Count(dirs[i], "/"), strings.Count(dirs[j], "/")
+		if di != dj {
+			return di < dj
+		}
+		return dirs[i] < dirs[j]
+	})
+	return dirs, nil
+}
+
+func resolveTreeRef(gitDir, ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "HEAD"
+	}
+	switch {
+	case refExists(gitDir, "refs/heads/"+ref):
+		return "refs/heads/" + ref
+	case refExists(gitDir, "refs/remotes/origin/"+ref):
+		return "refs/remotes/origin/" + ref
+	case refExists(gitDir, "refs/remotes/"+ref):
+		return "refs/remotes/" + ref
+	case exec.Command("git", "-C", gitDir, "rev-parse", "--verify", "--quiet", ref+"^{tree}").Run() == nil:
+		return ref
+	default:
+		return "HEAD"
+	}
 }
 
 func worktreeGitDirAndDest(repoPath, branch string) (gitDir, dest string) {
@@ -513,7 +635,7 @@ func CheckoutPR(repoPath string, n int) (dest, branch string, existing bool, err
 	if err != nil {
 		return "", "", false, fmt.Errorf("git fetch %s: %s", refspec, cleanGitOutput(out, err))
 	}
-	dest, err = AddWorktree(repoPath, branch)
+	dest, err = AddWorktree(repoPath, branch, WorktreeOptions{})
 	return dest, branch, false, err
 }
 
@@ -634,16 +756,44 @@ var monorepoGitConfig = [][2]string{
 	{"gwn.monorepo", "true"},
 }
 
+// ensureWorktreeConfig enables extensions.worktreeConfig=true so per-worktree
+// settings (like sparse-checkout) don't collide across linked worktrees. For
+// bare repos it moves core.bare=true into the bare dir's own config.worktree
+// per git-worktree(1), otherwise core.bare leaks into every linked worktree.
+func ensureWorktreeConfig(repoPath string) error {
+	gitDir := repoPath
+	isBare := false
+	if dir, ok := bareGitDir(repoPath); ok {
+		gitDir = dir
+		isBare = true
+	}
+
+	for _, kv := range [][2]string{
+		{"core.repositoryformatversion", "1"},
+		{"extensions.worktreeConfig", "true"},
+	} {
+		if out, err := exec.Command("git", "-C", gitDir, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
+			return fmt.Errorf("git config %s: %s", kv[0], cleanGitOutput(out, err))
+		}
+	}
+
+	if isBare {
+		_ = exec.Command("git", "-C", gitDir, "config", "--unset", "core.bare").Run()
+		if out, err := exec.Command("git", "-C", gitDir, "config", "--worktree", "core.bare", "true").CombinedOutput(); err != nil {
+			return fmt.Errorf("git config --worktree core.bare: %s", cleanGitOutput(out, err))
+		}
+	}
+	return nil
+}
+
 // OptimizeMonorepo writes repo-level performance git config (fsmonitor,
 // manyFiles, commitGraph, parallel checkout, worktreeConfig) and marks the
 // repo with gwn.monorepo=true. Background git maintenance is started on a
 // best-effort basis.
 func OptimizeMonorepo(repoPath string) error {
 	gitDir := repoPath
-	isBare := false
 	if dir, ok := bareGitDir(repoPath); ok {
 		gitDir = dir
-		isBare = true
 	}
 
 	for _, kv := range monorepoGitConfig {
@@ -652,14 +802,8 @@ func OptimizeMonorepo(repoPath string) error {
 		}
 	}
 
-	// With extensions.worktreeConfig=true, core.bare in the shared config
-	// leaks into every linked worktree ("must be run in a work tree"). Move
-	// core.bare=true into the bare dir's own config.worktree per git-worktree(1).
-	if isBare {
-		_ = exec.Command("git", "-C", gitDir, "config", "--unset", "core.bare").Run()
-		if out, err := exec.Command("git", "-C", gitDir, "config", "--worktree", "core.bare", "true").CombinedOutput(); err != nil {
-			return fmt.Errorf("git config --worktree core.bare: %s", cleanGitOutput(out, err))
-		}
+	if err := ensureWorktreeConfig(repoPath); err != nil {
+		return err
 	}
 
 	// Best-effort: scheduler backends (launchd/systemd/cron) may be unavailable
