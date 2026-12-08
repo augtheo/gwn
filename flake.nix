@@ -17,6 +17,7 @@
           inherit version;
           src = ./.;
           vendorHash = null;
+          nativeCheckInputs = [ pkgs.git ];
           ldflags = [ "-s" "-w" "-X github.com/augtheo/gwn/cmd.version=v${version}" ];
           meta = {
             description = "Git worktree/workspace navigator TUI";
