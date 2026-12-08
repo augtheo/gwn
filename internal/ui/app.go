@@ -381,7 +381,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.startFetchVisualSelection()
 			}
 			return m, m.startFetch()
-		case "ctrl+i":
+		case "ctrl+y":
 			return m, m.startImportReview()
 		case "ctrl+x":
 			m.startDeleteWorktree()
@@ -989,7 +989,7 @@ func (m Model) footerHints() (string, lipgloss.Color, []keyHint) {
 				{"^f", "fetch"},
 				{"dd/^x", "delete"},
 				{"^r", "review PRs"},
-				{"^i", "import review"},
+				{"^y", "import review"},
 				{"^p", "prune merged"},
 				{"^a", "launch agent"},
 			}
@@ -1008,7 +1008,7 @@ func (m Model) footerHints() (string, lipgloss.Color, []keyHint) {
 			{"^f", "fetch"},
 			{"dd/^x", "delete"},
 			{"^r", "review PRs"},
-			{"^i", "import review"},
+			{"^y", "import review"},
 			{"^p", "prune merged"},
 			{"q", "quit"},
 		}
@@ -1025,7 +1025,7 @@ func (m Model) footerHints() (string, lipgloss.Color, []keyHint) {
 			{"^f", "fetch"},
 			{"^x", "delete"},
 			{"^r", "review PRs"},
-			{"^i", "import review"},
+			{"^y", "import review"},
 			{"^p", "prune merged"},
 		}
 		if m.activeView {
@@ -1044,7 +1044,7 @@ func (m Model) footerHints() (string, lipgloss.Color, []keyHint) {
 		{"^f", "fetch"},
 		{"^x", "delete"},
 		{"^r", "review PRs"},
-		{"^i", "import review"},
+		{"^y", "import review"},
 		{"^p", "prune merged"},
 	}
 	if m.activeView {
