@@ -75,6 +75,9 @@ func TestCloneBareMonorepo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddWorktree: %v", err)
 	}
+	if out, err := exec.Command("git", "-C", wtPath, "status", "--porcelain").CombinedOutput(); err != nil {
+		t.Fatalf("git status in monorepo worktree failed: %v\n%s", err, out)
+	}
 	if err := RemoveWorktree(repoPath, wtPath); err != nil {
 		t.Fatalf("RemoveWorktree: %v", err)
 	}

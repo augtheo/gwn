@@ -640,13 +640,25 @@ var monorepoGitConfig = [][2]string{
 // best-effort basis.
 func OptimizeMonorepo(repoPath string) error {
 	gitDir := repoPath
+	isBare := false
 	if dir, ok := bareGitDir(repoPath); ok {
 		gitDir = dir
+		isBare = true
 	}
 
 	for _, kv := range monorepoGitConfig {
 		if out, err := exec.Command("git", "-C", gitDir, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
 			return fmt.Errorf("git config %s: %s", kv[0], cleanGitOutput(out, err))
+		}
+	}
+
+	// With extensions.worktreeConfig=true, core.bare in the shared config
+	// leaks into every linked worktree ("must be run in a work tree"). Move
+	// core.bare=true into the bare dir's own config.worktree per git-worktree(1).
+	if isBare {
+		_ = exec.Command("git", "-C", gitDir, "config", "--unset", "core.bare").Run()
+		if out, err := exec.Command("git", "-C", gitDir, "config", "--worktree", "core.bare", "true").CombinedOutput(); err != nil {
+			return fmt.Errorf("git config --worktree core.bare: %s", cleanGitOutput(out, err))
 		}
 	}
 
