@@ -827,7 +827,7 @@ func (m *Model) collapseOrJumpToParent() {
 }
 
 func (m Model) inputWidth() int {
-	w := m.width - 6
+	w := m.width - 4
 	if w < 20 {
 		w = 20
 	}
@@ -919,7 +919,11 @@ func (m Model) View() string {
 	}
 
 	listBox := renderListBox(m.listTitle(), body.String(), m.inputWidth(), bodyHeight)
-	return header.String() + listBox + "\n" + footer
+	return indentLines(header.String()+listBox+"\n"+footer, " ")
+}
+
+func indentLines(s, prefix string) string {
+	return prefix + strings.ReplaceAll(s, "\n", "\n"+prefix)
 }
 
 func renderListBox(title, body string, innerWidth, bodyHeight int) string {

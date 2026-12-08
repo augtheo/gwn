@@ -183,9 +183,12 @@ func TestListBoxWrapsItemsCleanly(t *testing.T) {
 			if len(lines) != m.height {
 				t.Fatalf("active=%v width=%d: got %d lines, want %d\n%s", active, w, len(lines), m.height, out)
 			}
-			wantWidth := m.inputWidth() + 2
+			wantWidth := m.inputWidth() + 3 // 1-col left margin + 2 border cols
 			// Lines 3..end are input box, list box, and footer boxes.
 			for i := 3; i < len(lines); i++ {
+				if !strings.HasPrefix(lines[i], " ") {
+					t.Errorf("active=%v width=%d line %d: expected 1-space left margin\n%s", active, w, i, lines[i])
+				}
 				if got := lipgloss.Width(lines[i]); got != wantWidth {
 					t.Errorf("active=%v width=%d line %d: got width %d, want %d\n%s", active, w, i, got, wantWidth, lines[i])
 				}
