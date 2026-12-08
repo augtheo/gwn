@@ -485,6 +485,31 @@ func RemoveWorktree(repoPath, worktreePath string) error {
 	return nil
 }
 
+// DeleteBranch force-deletes the local branch ref from repoPath (its .bare dir
+// if bare-structured, otherwise the repo itself). Default branches (main,
+// master), detached HEAD, and already-absent refs are skipped as no-ops.
+func DeleteBranch(repoPath, branch string) error {
+	branch = strings.TrimSpace(branch)
+	switch branch {
+	case "", "main", "master", "HEAD (detached)":
+		return nil
+	}
+
+	gitDir := repoPath
+	if dir, ok := bareGitDir(repoPath); ok {
+		gitDir = dir
+	}
+	if !refExists(gitDir, "refs/heads/"+branch) {
+		return nil
+	}
+
+	out, err := exec.Command("git", "-C", gitDir, "branch", "-D", branch).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("git branch -D %s: %s", branch, cleanGitOutput(out, err))
+	}
+	return nil
+}
+
 // RemoveWorkspace deletes an entire workspace from disk: its whole directory,
 // not just one linked worktree. For a git repo, any linked worktrees are
 // force-removed first (they may live outside ws.Path, e.g. the non-bare

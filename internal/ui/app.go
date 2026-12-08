@@ -337,7 +337,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "y", "enter":
 				targets := m.deleteTargets
 				m.cancelDelete()
-				return m, m.startBusy(deleteBusyLabel(targets), m.executeDelete(targets))
+				return m, m.startBusy(deleteBusyLabel(targets), m.executeDelete(targets, false))
+			case "b":
+				if hasDeletableBranch(m.deleteTargets) {
+					targets := m.deleteTargets
+					m.cancelDelete()
+					return m, m.startBusy(deleteBusyLabel(targets), m.executeDelete(targets, true))
+				}
+				m.cancelDelete()
+				return m, nil
 			default:
 				m.cancelDelete()
 				return m, nil
@@ -1228,6 +1236,15 @@ func (m Model) renderClaudeHint(hasSession bool, state scanner.ClaudeState) stri
 func (m Model) renderDeleteConfirm() string {
 	warn := lipgloss.NewStyle().Foreground(colRed)
 
+	hints := "y: confirm  any other key: cancel"
+	if hasDeletableBranch(m.deleteTargets) {
+		if len(m.deleteTargets) == 1 {
+			hints = "y: confirm  b: confirm + delete branch  any other key: cancel"
+		} else {
+			hints = "y: confirm  b: confirm + delete branches  any other key: cancel"
+		}
+	}
+
 	if len(m.deleteTargets) == 1 {
 		t := m.deleteTargets[0]
 		what := "worktree "
@@ -1235,7 +1252,7 @@ func (m Model) renderDeleteConfirm() string {
 			what = "workspace "
 		}
 		return warn.Render("  delete "+what+t.label+deleteTargetNote(t)+"? ") +
-			styleHints.Render("y: confirm  any other key: cancel")
+			styleHints.Render(hints)
 	}
 
 	var b strings.Builder
@@ -1247,8 +1264,23 @@ func (m Model) renderDeleteConfirm() string {
 		}
 		b.WriteString(warn.Render("    "+kind+" "+t.label+deleteTargetNote(t)) + "\n")
 	}
-	b.WriteString(styleHints.Render("y: confirm  any other key: cancel"))
+	b.WriteString(styleHints.Render(hints))
 	return b.String()
+}
+
+func hasDeletableBranch(targets []deleteTarget) bool {
+	for _, t := range targets {
+		if t.kind != deleteWorktreeKind {
+			continue
+		}
+		switch t.label {
+		case "", "main", "master", "HEAD (detached)":
+			continue
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // deleteTargetNote renders the inline warnings shown next to a queued
@@ -2163,7 +2195,7 @@ func (m *Model) cancelDelete() {
 // state as it goes, then reports which repos need their worktree list
 // refreshed (worktree-kind targets) and which workspace paths no longer
 // exist on disk at all (workspace-kind targets).
-func (m Model) executeDelete(targets []deleteTarget) tea.Cmd {
+func (m Model) executeDelete(targets []deleteTarget, deleteBranches bool) tea.Cmd {
 	st := m.st
 	return func() tea.Msg {
 		var msg bulkDeletedMsg
@@ -2173,6 +2205,11 @@ func (m Model) executeDelete(targets []deleteTarget) tea.Cmd {
 				if err := scanner.RemoveWorktree(t.repoPath, t.path); err != nil {
 					msg.errs = append(msg.errs, err)
 					continue
+				}
+				if deleteBranches {
+					if err := scanner.DeleteBranch(t.repoPath, t.label); err != nil {
+						msg.errs = append(msg.errs, err)
+					}
 				}
 				if t.hasSession {
 					_ = tmux.KillSession(t.sessionName)

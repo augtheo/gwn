@@ -255,3 +255,46 @@ func TestSparseCheckoutStandardBareRepo(t *testing.T) {
 		t.Fatalf("git status failed: %v\n%s", err, out)
 	}
 }
+
+func TestDeleteBranch(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	origin := initSourceRepo(t)
+	scanRoot := t.TempDir()
+
+	repoPath, _, err := CloneBare(scanRoot, "repo", origin, CloneOptions{})
+	if err != nil {
+		t.Fatalf("CloneBare: %v", err)
+	}
+
+	wtPath, err := AddWorktreeFrom(repoPath, "feat-x", "main", false, WorktreeOptions{})
+	if err != nil {
+		t.Fatalf("AddWorktreeFrom: %v", err)
+	}
+	if err := RemoveWorktree(repoPath, wtPath); err != nil {
+		t.Fatalf("RemoveWorktree: %v", err)
+	}
+	if err := DeleteBranch(repoPath, "feat-x"); err != nil {
+		t.Fatalf("DeleteBranch(feat-x): %v", err)
+	}
+
+	// Re-creating a worktree with the same branch name must now succeed.
+	wtPath2, err := AddWorktreeFrom(repoPath, "feat-x", "main", false, WorktreeOptions{})
+	if err != nil {
+		t.Fatalf("AddWorktreeFrom(recreate feat-x): %v", err)
+	}
+	if err := RemoveWorktree(repoPath, wtPath2); err != nil {
+		t.Fatalf("RemoveWorktree: %v", err)
+	}
+
+	// Default branches and detached HEAD are never deleted.
+	bareDir := filepath.Join(repoPath, ".bare")
+	for _, protected := range []string{"main", "master", "HEAD (detached)", ""} {
+		if err := DeleteBranch(repoPath, protected); err != nil {
+			t.Errorf("DeleteBranch(%q): unexpected err %v", protected, err)
+		}
+	}
+	if !refExists(bareDir, "refs/heads/main") {
+		t.Errorf("expected refs/heads/main to still exist")
+	}
+}
