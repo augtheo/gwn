@@ -44,7 +44,7 @@ func runReview(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid PR number %q: %w", args[1], err)
 	}
 
-	worktreePath, branch, existing, err := scanner.CheckoutPR(abs, n)
+	worktreePath, branch, existing, err := scanner.CheckoutPR(abs, n, scanner.WorktreeOptions{})
 	if err != nil {
 		return err
 	}

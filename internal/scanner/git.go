@@ -70,6 +70,9 @@ type WorktreeInfo struct {
 	// ClaudeState is the last known turn state of a Claude Code session
 	// running at Path, reported via hooks. Only meaningful when HasSession.
 	ClaudeState ClaudeState
+	// SparseDirs lists the cone directories checked out when sparse-checkout
+	// is enabled on this worktree; empty means a full checkout.
+	SparseDirs []string
 	// Agents are the agent tmux windows currently live in this worktree's
 	// session (empty unless HasSession). Populated at reconcile time from
 	// tmux, not persisted.
@@ -216,6 +219,57 @@ func cleanSparsePaths(paths []string) []string {
 		}
 	}
 	return out
+}
+
+// SparseDirs returns the cone directories currently configured for
+// worktreePath, or nil if sparse-checkout is not enabled.
+func SparseDirs(worktreePath string) []string {
+	out, err := exec.Command("git", "-C", worktreePath, "config", "--bool", "--get", "core.sparseCheckout").Output()
+	if err != nil || strings.TrimSpace(string(out)) != "true" {
+		return nil
+	}
+	listOut, err := exec.Command("git", "-C", worktreePath, "sparse-checkout", "list").Output()
+	if err != nil {
+		return nil
+	}
+	var dirs []string
+	for _, line := range strings.Split(strings.TrimSpace(string(listOut)), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			dirs = append(dirs, line)
+		}
+	}
+	return dirs
+}
+
+// SetSparseDirs updates the sparse-checkout cone directories for an existing
+// worktree. Passing an empty slice disables sparse-checkout (restoring a full
+// working tree).
+func SetSparseDirs(repoPath, worktreePath string, paths []string) error {
+	cleaned := cleanSparsePaths(paths)
+	if len(cleaned) == 0 {
+		if len(SparseDirs(worktreePath)) == 0 {
+			return nil
+		}
+		if out, err := exec.Command("git", "-C", worktreePath, "sparse-checkout", "disable").CombinedOutput(); err != nil {
+			return fmt.Errorf("git sparse-checkout disable: %s", cleanGitOutput(out, err))
+		}
+		return nil
+	}
+
+	if err := ensureWorktreeConfig(repoPath); err != nil {
+		return err
+	}
+	if len(SparseDirs(worktreePath)) == 0 {
+		if out, err := exec.Command("git", "-C", worktreePath, "sparse-checkout", "init", "--cone", "--sparse-index").CombinedOutput(); err != nil {
+			return fmt.Errorf("git sparse-checkout init: %s", cleanGitOutput(out, err))
+		}
+	}
+	setArgs := append([]string{"-C", worktreePath, "sparse-checkout", "set", "--"}, cleaned...)
+	if out, err := exec.Command("git", setArgs...).CombinedOutput(); err != nil {
+		return fmt.Errorf("git sparse-checkout set: %s", cleanGitOutput(out, err))
+	}
+	return nil
 }
 
 func applySparseCheckout(gitDir, dest string, paths []string) error {
@@ -645,7 +699,7 @@ func ListOpenPRs(repoPath string) ([]PRInfo, error) {
 // is returned so the caller can SyncPR it. Otherwise the PR head is fetched
 // into refs/heads/pr-<n> and a fresh worktree is added for it. If pr-<n> is
 // checked out in some other worktree, that one is reused.
-func CheckoutPR(repoPath string, n int) (dest, branch string, existing bool, err error) {
+func CheckoutPR(repoPath string, n int, opts WorktreeOptions) (dest, branch string, existing bool, err error) {
 	branch = fmt.Sprintf("pr-%d", n)
 	gitDir, dest := worktreeGitDirAndDest(repoPath, branch)
 
@@ -660,7 +714,7 @@ func CheckoutPR(repoPath string, n int) (dest, branch string, existing bool, err
 	if err != nil {
 		return "", "", false, fmt.Errorf("git fetch %s: %s", refspec, cleanGitOutput(out, err))
 	}
-	dest, err = AddWorktree(repoPath, branch, WorktreeOptions{})
+	dest, err = AddWorktree(repoPath, branch, opts)
 	return dest, branch, false, err
 }
 
@@ -775,9 +829,13 @@ var monorepoGitConfig = [][2]string{
 	{"feature.manyFiles", "true"},
 	{"core.fsmonitor", "true"},
 	{"checkout.workers", "0"},
+	{"fetch.parallel", "0"},
 	{"core.commitGraph", "true"},
 	{"fetch.writeCommitGraph", "true"},
 	{"gc.writeCommitGraph", "true"},
+	{"core.multiPackIndex", "true"},
+	{"core.multiPackIndexBitmaps", "true"},
+	{"remote.origin.tagOpt", "--no-tags"},
 	{"gwn.monorepo", "true"},
 }
 
@@ -876,33 +934,45 @@ func CloneBare(scanRoot, name, url string, opts CloneOptions) (repoPath string, 
 			return "", "", err
 		}
 	}
-	if out, err := exec.Command("git", "-C", bareDir, "fetch", "origin").CombinedOutput(); err != nil {
-		return "", "", fmt.Errorf("git fetch: %s", cleanGitOutput(out, err))
+	if err := seedOriginRefs(bareDir); err != nil {
+		return "", "", err
 	}
 
-	branch, err := defaultRemoteBranch(url)
-	if err != nil || branch == "" {
+	branch := bareHeadBranch(bareDir)
+	if branch == "" {
 		branch = "main"
 	}
 
 	return repoPath, branch, nil
 }
 
-func defaultRemoteBranch(url string) (string, error) {
-	out, err := exec.Command("git", "ls-remote", "--symref", url, "HEAD").Output()
+// seedOriginRefs creates refs/remotes/origin/* locally from the freshly cloned
+// refs/heads/* so callers see remote-tracking refs immediately without a second
+// network fetch after `git clone --bare`.
+func seedOriginRefs(bareDir string) error {
+	out, err := exec.Command("git", "-C", bareDir, "for-each-ref",
+		"--format=create refs/remotes/origin/%(refname:lstrip=2) %(objectname)",
+		"refs/heads/").Output()
 	if err != nil {
-		return "", err
+		return fmt.Errorf("git for-each-ref: %w", err)
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if !strings.HasPrefix(line, "ref: ") {
-			continue
-		}
-		fields := strings.Fields(strings.TrimPrefix(line, "ref: "))
-		if len(fields) > 0 {
-			return strings.TrimPrefix(fields[0], "refs/heads/"), nil
-		}
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil
 	}
-	return "", fmt.Errorf("could not determine default branch")
+	cmd := exec.Command("git", "-C", bareDir, "update-ref", "--stdin")
+	cmd.Stdin = bytes.NewReader(out)
+	if res, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git update-ref: %s", cleanGitOutput(res, err))
+	}
+	return nil
+}
+
+func bareHeadBranch(bareDir string) string {
+	out, err := exec.Command("git", "-C", bareDir, "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func detectWorkspace(path string) Workspace {
@@ -999,6 +1069,7 @@ type WorktreeStatus struct {
 	RemoteMissing bool
 	LastCommit    time.Time
 	ClaudeState   ClaudeState
+	SparseDirs    []string
 }
 
 // AnnotateWorktree computes path's status fields against its own directory —
@@ -1012,6 +1083,7 @@ func AnnotateWorktree(path, branch string) WorktreeStatus {
 		PushedRemote:  isPushedToRemote(path, branch),
 		RemoteMissing: remoteBranchMissing(path, branch),
 		ClaudeState:   readClaudeState(path),
+		SparseDirs:    SparseDirs(path),
 	}
 }
 

@@ -227,6 +227,33 @@ func TestSparseCheckoutMonorepo(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(fullWT, "services/auth/main.go")); err != nil {
 		t.Errorf("expected services/auth/main.go in full worktree: %v", err)
 	}
+	if got := SparseDirs(fullWT); len(got) != 0 {
+		t.Errorf("SparseDirs(fullWT) = %v, want empty", got)
+	}
+	if got := SparseDirs(sparseWT); !reflect.DeepEqual(got, []string{"services/billing"}) {
+		t.Errorf("SparseDirs(sparseWT) = %v, want [services/billing]", got)
+	}
+
+	// Expand sparseWT to include libs/shared, then disable sparse completely.
+	if err := SetSparseDirs(repoPath, sparseWT, []string{"services/billing", "libs/shared"}); err != nil {
+		t.Fatalf("SetSparseDirs(expand): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sparseWT, "libs/shared/util.go")); err != nil {
+		t.Errorf("expected libs/shared/util.go after SetSparseDirs: %v", err)
+	}
+	if got := SparseDirs(sparseWT); !reflect.DeepEqual(got, []string{"libs/shared", "services/billing"}) {
+		t.Errorf("SparseDirs after expand = %v, want [libs/shared services/billing]", got)
+	}
+
+	if err := SetSparseDirs(repoPath, sparseWT, nil); err != nil {
+		t.Fatalf("SetSparseDirs(disable): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sparseWT, "services/auth/main.go")); err != nil {
+		t.Errorf("expected services/auth/main.go after disabling sparse: %v", err)
+	}
+	if got := SparseDirs(sparseWT); len(got) != 0 {
+		t.Errorf("SparseDirs after disable = %v, want empty", got)
+	}
 }
 
 func TestSparseCheckoutStandardBareRepo(t *testing.T) {
