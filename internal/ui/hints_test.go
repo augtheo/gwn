@@ -58,3 +58,21 @@ func TestViewHeightFitsTerminal(t *testing.T) {
 		t.Fatalf("got %d lines, want %d\n%s", lines, m.height, out)
 	}
 }
+
+func TestSplitHintBoxDivider(t *testing.T) {
+	m := New(&config.Config{VimMode: true}, &state.State{}, nil)
+	m.mode = modeNormal
+	m.activeView = true
+
+	m.width = 100
+	wide := m.renderFooter()
+	if !strings.Contains(wide, "┬") || !strings.Contains(wide, "global") {
+		t.Fatalf("expected split divider and global header at width 100:\n%s", wide)
+	}
+
+	m.width = 36
+	narrow := m.renderFooter()
+	if strings.Contains(narrow, "┬") {
+		t.Fatalf("expected single-pane fallback at width 36:\n%s", narrow)
+	}
+}

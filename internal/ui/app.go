@@ -895,8 +895,9 @@ func (m Model) View() string {
 }
 
 type keyHint struct {
-	key  string
-	desc string
+	key    string
+	desc   string
+	global bool
 }
 
 func (m Model) renderFooter() string {
@@ -910,11 +911,11 @@ func (m Model) renderFooter() string {
 		return m.renderDeleteConfirm()
 	}
 
-	badge, badgeColor, hints := m.footerHints()
-	return renderHintBox(badge, badgeColor, hints, m.inputWidth())
+	badge, badgeColor, local, global := m.footerHints()
+	return renderHintBox(badge, badgeColor, local, global, m.inputWidth())
 }
 
-func (m Model) footerHints() (string, lipgloss.Color, []keyHint) {
+func (m Model) footerHints() (string, lipgloss.Color, []keyHint, []keyHint) {
 	switch {
 	case m.pickingSparseDirs:
 		action := "full checkout"
@@ -922,50 +923,50 @@ func (m Model) footerHints() (string, lipgloss.Color, []keyHint) {
 			action = fmt.Sprintf("sparse checkout (%d)", n)
 		}
 		return "", "", []keyHint{
-			{"space/tab", "toggle"},
-			{"enter", action},
-			{"esc", "cancel"},
-		}
+			{key: "space/tab", desc: "toggle"},
+			{key: "enter", desc: action},
+			{key: "esc", desc: "cancel"},
+		}, nil
 	case m.forkingWorktree:
 		return "", "", []keyHint{
-			{"enter", "fork from " + m.forkBaseLabel()},
-			{"^s", "sparse [" + m.sparseToggleLabel() + "]"},
-			{"esc", "cancel"},
-		}
+			{key: "enter", desc: "fork from " + m.forkBaseLabel()},
+			{key: "^s", desc: "sparse [" + m.sparseToggleLabel() + "]"},
+			{key: "esc", desc: "cancel"},
+		}, nil
 	case m.creatingWorktree:
 		return "", "", []keyHint{
-			{"enter", "checkout"},
-			{"^f", "fork from selected"},
-			{"^s", "sparse [" + m.sparseToggleLabel() + "]"},
-			{"tab", m.branchSourceLabel()},
-			{"esc", "cancel"},
-		}
+			{key: "enter", desc: "checkout"},
+			{key: "^f", desc: "fork from selected"},
+			{key: "^s", desc: "sparse [" + m.sparseToggleLabel() + "]"},
+			{key: "tab", desc: m.branchSourceLabel()},
+			{key: "esc", desc: "cancel"},
+		}, nil
 	case m.cloningRepo:
 		return "", "", []keyHint{
-			{"enter", "clone"},
-			{"tab", "toggle monorepo"},
-			{"esc", "cancel"},
-		}
+			{key: "enter", desc: "clone"},
+			{key: "tab", desc: "toggle monorepo"},
+			{key: "esc", desc: "cancel"},
+		}, nil
 	case m.pickingPR:
 		return "", "", []keyHint{
-			{"enter", "checkout PR"},
-			{"esc", "cancel"},
-		}
+			{key: "enter", desc: "checkout PR"},
+			{key: "esc", desc: "cancel"},
+		}, nil
 	case m.pickingAgent:
 		return "", "", []keyHint{
-			{"enter", "launch agent"},
-			{"j/k", "move"},
-			{"esc", "cancel"},
-		}
+			{key: "enter", desc: "launch agent"},
+			{key: "j/k", desc: "move"},
+			{key: "esc", desc: "cancel"},
+		}, nil
 	case m.cfg.VimMode && m.mode == modeVisual:
 		return "VISUAL", colMauve, []keyHint{
-			{"j/k", "extend"},
-			{"gg/G", "top/bottom"},
-			{"^d/^u", "half page"},
-			{"d", "delete selected"},
-			{"^f", "fetch selected"},
-			{"esc/V", "cancel"},
-		}
+			{key: "j/k", desc: "extend"},
+			{key: "gg/G", desc: "top/bottom"},
+			{key: "^d/^u", desc: "half page"},
+			{key: "d", desc: "delete selected"},
+			{key: "^f", desc: "fetch selected"},
+			{key: "esc/V", desc: "cancel"},
+		}, nil
 	}
 
 	tabDesc := "active view"
@@ -974,110 +975,202 @@ func (m Model) footerHints() (string, lipgloss.Color, []keyHint) {
 	}
 
 	if m.cfg.VimMode && m.mode == modeNormal {
+		global := []keyHint{
+			{key: "tab", desc: tabDesc, global: true},
+			{key: "^g", desc: "clone repo", global: true},
+			{key: "^p", desc: "prune merged", global: true},
+			{key: "q", desc: "quit", global: true},
+		}
 		if m.activeView {
 			return "NORMAL", colBlue, []keyHint{
-				{"i /", "search"},
-				{"j/k", "move"},
-				{"gg/G", "top/bottom"},
-				{"^d/^u", "half page"},
-				{"enter/l", "open"},
-				{"tab", tabDesc},
-				{"V", "visual"},
-				{"q", "quit"},
-				{"^t", "new worktree"},
-				{"^g", "clone repo"},
-				{"^f", "fetch"},
-				{"dd/^x", "delete"},
-				{"^r", "review PRs"},
-				{"^y", "import review"},
-				{"^p", "prune merged"},
-				{"^a", "launch agent"},
-			}
+				{key: "i /", desc: "search"},
+				{key: "j/k", desc: "move"},
+				{key: "gg/G", desc: "top/bottom"},
+				{key: "^d/^u", desc: "half page"},
+				{key: "enter/l", desc: "open"},
+				{key: "V", desc: "visual"},
+				{key: "^t", desc: "new worktree"},
+				{key: "^f", desc: "fetch"},
+				{key: "dd/^x", desc: "delete"},
+				{key: "^r", desc: "review PRs"},
+				{key: "^y", desc: "import review"},
+				{key: "^a", desc: "launch agent"},
+			}, global
 		}
 		return "NORMAL", colBlue, []keyHint{
-			{"i /", "search"},
-			{"j/k", "move"},
-			{"gg/G", "top/bottom"},
-			{"^d/^u", "half page"},
-			{"enter/l", "open/expand"},
-			{"h", "collapse"},
-			{"tab", tabDesc},
-			{"V", "visual"},
-			{"^t", "new worktree"},
-			{"^g", "clone repo"},
-			{"^f", "fetch"},
-			{"dd/^x", "delete"},
-			{"^r", "review PRs"},
-			{"^y", "import review"},
-			{"^p", "prune merged"},
-			{"q", "quit"},
-		}
+			{key: "i /", desc: "search"},
+			{key: "j/k", desc: "move"},
+			{key: "gg/G", desc: "top/bottom"},
+			{key: "^d/^u", desc: "half page"},
+			{key: "enter/l", desc: "open/expand"},
+			{key: "h", desc: "collapse"},
+			{key: "V", desc: "visual"},
+			{key: "^t", desc: "new worktree"},
+			{key: "^f", desc: "fetch"},
+			{key: "dd/^x", desc: "delete"},
+			{key: "^r", desc: "review PRs"},
+			{key: "^y", desc: "import review"},
+		}, global
 	}
 
 	if m.cfg.VimMode {
-		hints := []keyHint{
-			{"esc", "normal mode"},
-			{"enter", "open"},
-			{"↑/↓", "navigate"},
-			{"tab", tabDesc},
-			{"^t", "new worktree"},
-			{"^g", "clone repo"},
-			{"^f", "fetch"},
-			{"^x", "delete"},
-			{"^r", "review PRs"},
-			{"^y", "import review"},
-			{"^p", "prune merged"},
+		local := []keyHint{
+			{key: "esc", desc: "normal mode"},
+			{key: "enter", desc: "open"},
+			{key: "↑/↓", desc: "navigate"},
+			{key: "^t", desc: "new worktree"},
+			{key: "^f", desc: "fetch"},
+			{key: "^x", desc: "delete"},
+			{key: "^r", desc: "review PRs"},
+			{key: "^y", desc: "import review"},
 		}
 		if m.activeView {
-			hints = append(hints, keyHint{"^a", "launch agent"})
+			local = append(local, keyHint{key: "^a", desc: "launch agent"})
 		}
-		return "INSERT", colGreen, hints
+		global := []keyHint{
+			{key: "tab", desc: tabDesc, global: true},
+			{key: "^g", desc: "clone repo", global: true},
+			{key: "^p", desc: "prune merged", global: true},
+		}
+		return "INSERT", colGreen, local, global
 	}
 
-	hints := []keyHint{
-		{"enter", "open"},
-		{"↑/↓", "navigate"},
-		{"tab", tabDesc},
-		{"esc/^c", "quit"},
-		{"^t", "new worktree"},
-		{"^g", "clone repo"},
-		{"^f", "fetch"},
-		{"^x", "delete"},
-		{"^r", "review PRs"},
-		{"^y", "import review"},
-		{"^p", "prune merged"},
+	local := []keyHint{
+		{key: "enter", desc: "open"},
+		{key: "↑/↓", desc: "navigate"},
+		{key: "^t", desc: "new worktree"},
+		{key: "^f", desc: "fetch"},
+		{key: "^x", desc: "delete"},
+		{key: "^r", desc: "review PRs"},
+		{key: "^y", desc: "import review"},
 	}
 	if m.activeView {
-		hints = append(hints, keyHint{"^a", "launch agent"})
+		local = append(local, keyHint{key: "^a", desc: "launch agent"})
 	}
-	return "", "", hints
+	global := []keyHint{
+		{key: "tab", desc: tabDesc, global: true},
+		{key: "^g", desc: "clone repo", global: true},
+		{key: "^p", desc: "prune merged", global: true},
+		{key: "esc/^c", desc: "quit", global: true},
+	}
+	return "", "", local, global
 }
 
-func renderHintBox(badge string, badgeColor lipgloss.Color, hints []keyHint, innerWidth int) string {
+const (
+	hintKeyDescGap = 2
+	hintColGap     = 3
+)
+
+func renderHintBox(badge string, badgeColor lipgloss.Color, local, global []keyHint, innerWidth int) string {
 	if innerWidth < 12 {
 		innerWidth = 12
 	}
-	contentWidth := innerWidth - 2 // 1 space padding on each side
 
-	var top string
-	if badge != "" {
-		badgeStr := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Render(badge)
-		fill := innerWidth - 3 - lipgloss.Width(badge)
-		if fill < 0 {
-			fill = 0
+	if len(global) > 0 {
+		gKeyW, gDescW := 0, 0
+		for _, h := range global {
+			if w := lipgloss.Width(h.key); w > gKeyW {
+				gKeyW = w
+			}
+			if w := lipgloss.Width(h.desc); w > gDescW {
+				gDescW = w
+			}
 		}
-		top = styleHintBorder.Render("╭─ ") + badgeStr + styleHintBorder.Render(" "+strings.Repeat("─", fill)+"╮")
-	} else {
-		top = styleHintBorder.Render("╭" + strings.Repeat("─", innerWidth) + "╮")
+		rightInnerW := gKeyW + hintKeyDescGap + gDescW + 2
+		const globalTitle = "global"
+		if minTitleW := lipgloss.Width(globalTitle) + 4; rightInnerW < minTitleW {
+			rightInnerW = minTitleW
+		}
+		leftInnerW := innerWidth - 1 - rightInnerW
+		if leftInnerW >= 20 {
+			return renderSplitHintBox(badge, badgeColor, globalTitle, local, global, leftInnerW, rightInnerW)
+		}
+		// Terminal too narrow for a side-by-side split: merge into one box
+		// while preserving the global key color.
+		combined := make([]keyHint, 0, len(local)+len(global))
+		combined = append(combined, local...)
+		combined = append(combined, global...)
+		local = combined
 	}
+
+	contentWidth := innerWidth - 2
+	rows := layoutHintGrid(local, contentWidth, 4)
+
+	top := styleHintBorder.Render("╭") + renderBorderTitle(badge, badgeColor, true, innerWidth) + styleHintBorder.Render("╮")
 	bottom := styleHintBorder.Render("╰" + strings.Repeat("─", innerWidth) + "╯")
+	leftEdge := styleHintBorder.Render("│") + " "
+	rightEdge := " " + styleHintBorder.Render("│")
 
-	const (
-		keyDescGap = 2
-		colGap     = 3
-		maxCols    = 4
-	)
+	lines := make([]string, 0, len(rows)+2)
+	lines = append(lines, top)
+	for _, r := range rows {
+		lines = append(lines, leftEdge+r+rightEdge)
+	}
+	lines = append(lines, bottom)
+	return strings.Join(lines, "\n")
+}
 
+func renderSplitHintBox(badge string, badgeColor lipgloss.Color, rightTitle string, local, global []keyHint, leftInnerW, rightInnerW int) string {
+	leftContentW := leftInnerW - 2
+	rightContentW := rightInnerW - 2
+
+	leftRows := layoutHintGrid(local, leftContentW, 3)
+	rightRows := layoutHintGrid(global, rightContentW, 1)
+
+	totalRows := len(leftRows)
+	if len(rightRows) > totalRows {
+		totalRows = len(rightRows)
+	}
+	leftBlank := strings.Repeat(" ", leftContentW)
+	rightBlank := strings.Repeat(" ", rightContentW)
+
+	top := styleHintBorder.Render("╭") +
+		renderBorderTitle(badge, badgeColor, true, leftInnerW) +
+		styleHintBorder.Render("┬") +
+		renderBorderTitle(rightTitle, colMauve, false, rightInnerW) +
+		styleHintBorder.Render("╮")
+	bottom := styleHintBorder.Render("╰" + strings.Repeat("─", leftInnerW) + "┴" + strings.Repeat("─", rightInnerW) + "╯")
+
+	leftEdge := styleHintBorder.Render("│") + " "
+	midEdge := " " + styleHintBorder.Render("│") + " "
+	rightEdge := " " + styleHintBorder.Render("│")
+
+	lines := make([]string, 0, totalRows+2)
+	lines = append(lines, top)
+	for i := 0; i < totalRows; i++ {
+		l := leftBlank
+		if i < len(leftRows) {
+			l = leftRows[i]
+		}
+		r := rightBlank
+		if i < len(rightRows) {
+			r = rightRows[i]
+		}
+		lines = append(lines, leftEdge+l+midEdge+r+rightEdge)
+	}
+	lines = append(lines, bottom)
+	return strings.Join(lines, "\n")
+}
+
+func renderBorderTitle(title string, color lipgloss.Color, bold bool, width int) string {
+	if title == "" {
+		return styleHintBorder.Render(strings.Repeat("─", width))
+	}
+	s := lipgloss.NewStyle().Foreground(color)
+	if bold {
+		s = s.Bold(true)
+	}
+	fill := width - 3 - lipgloss.Width(title)
+	if fill < 0 {
+		fill = 0
+	}
+	return styleHintBorder.Render("─ ") + s.Render(title) + styleHintBorder.Render(" "+strings.Repeat("─", fill))
+}
+
+func layoutHintGrid(hints []keyHint, contentWidth, maxCols int) []string {
+	if len(hints) == 0 {
+		return nil
+	}
 	cols, rows := 1, len(hints)
 	var keyW, descW []int
 
@@ -1106,9 +1199,9 @@ func renderHintBox(badge string, badgeColor lipgloss.Color, hints []keyHint, inn
 				}
 			}
 		}
-		total := (c - 1) * colGap
+		total := (c - 1) * hintColGap
 		for col := 0; col < c; col++ {
-			total += kw[col] + keyDescGap + dw[col]
+			total += kw[col] + hintKeyDescGap + dw[col]
 		}
 		if total <= contentWidth || c == 1 {
 			cols, rows = c, r
@@ -1117,11 +1210,7 @@ func renderHintBox(badge string, badgeColor lipgloss.Color, hints []keyHint, inn
 		}
 	}
 
-	leftEdge := styleHintBorder.Render("│") + " "
-	rightEdge := " " + styleHintBorder.Render("│")
-
-	lines := make([]string, 0, rows+2)
-	lines = append(lines, top)
+	out := make([]string, 0, rows)
 	for r := 0; r < rows; r++ {
 		var row strings.Builder
 		rowWidth := 0
@@ -1131,14 +1220,14 @@ func renderHintBox(badge string, badgeColor lipgloss.Color, hints []keyHint, inn
 				break
 			}
 			if c > 0 {
-				row.WriteString(strings.Repeat(" ", colGap))
-				rowWidth += colGap
+				row.WriteString(strings.Repeat(" ", hintColGap))
+				rowWidth += hintColGap
 			}
 			h := hints[idx]
 			k := padRight(h.key, keyW[c])
 			d := h.desc
-			if cols == 1 && keyW[0]+keyDescGap+lipgloss.Width(d) > contentWidth {
-				maxDesc := contentWidth - keyW[0] - keyDescGap
+			if cols == 1 && keyW[0]+hintKeyDescGap+lipgloss.Width(d) > contentWidth {
+				maxDesc := contentWidth - keyW[0] - hintKeyDescGap
 				if maxDesc < 1 {
 					d = ""
 				} else {
@@ -1147,17 +1236,20 @@ func renderHintBox(badge string, badgeColor lipgloss.Color, hints []keyHint, inn
 			} else if c < cols-1 {
 				d = padRight(d, descW[c])
 			}
-			cell := styleHintKey.Render(k) + strings.Repeat(" ", keyDescGap) + styleHintDesc.Render(d)
+			keyStyle := styleHintKey
+			if h.global {
+				keyStyle = styleHintGlobalKey
+			}
+			cell := keyStyle.Render(k) + strings.Repeat(" ", hintKeyDescGap) + styleHintDesc.Render(d)
 			row.WriteString(cell)
-			rowWidth += lipgloss.Width(k) + keyDescGap + lipgloss.Width(d)
+			rowWidth += lipgloss.Width(k) + hintKeyDescGap + lipgloss.Width(d)
 		}
 		if pad := contentWidth - rowWidth; pad > 0 {
 			row.WriteString(strings.Repeat(" ", pad))
 		}
-		lines = append(lines, leftEdge+row.String()+rightEdge)
+		out = append(out, row.String())
 	}
-	lines = append(lines, bottom)
-	return strings.Join(lines, "\n")
+	return out
 }
 
 func padRight(s string, width int) string {

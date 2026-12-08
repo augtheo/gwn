@@ -111,6 +111,9 @@ var (
 	styleHintKey = lipgloss.NewStyle().
 			Foreground(colBlue)
 
+	styleHintGlobalKey = lipgloss.NewStyle().
+				Foreground(colMauve)
+
 	styleHintDesc = lipgloss.NewStyle().
 			Foreground(colOverlay)
 
