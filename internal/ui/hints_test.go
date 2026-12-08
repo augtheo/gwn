@@ -184,14 +184,17 @@ func TestListBoxWrapsItemsCleanly(t *testing.T) {
 				t.Fatalf("active=%v width=%d: got %d lines, want %d\n%s", active, w, len(lines), m.height, out)
 			}
 			wantWidth := m.inputWidth() + 3 // 1-col left margin + 2 border cols
-			// Lines 3..end are input box, list box, and footer boxes.
-			for i := 3; i < len(lines); i++ {
+			// Lines 1..end are input box, list box, and footer boxes.
+			for i := 1; i < len(lines); i++ {
 				if !strings.HasPrefix(lines[i], " ") {
 					t.Errorf("active=%v width=%d line %d: expected 1-space left margin\n%s", active, w, i, lines[i])
 				}
 				if got := lipgloss.Width(lines[i]); got != wantWidth {
 					t.Errorf("active=%v width=%d line %d: got width %d, want %d\n%s", active, w, i, got, wantWidth, lines[i])
 				}
+			}
+			if strings.Contains(out, "●") {
+				t.Errorf("active=%v width=%d: expected no session dot ● in output\n%s", active, w, out)
 			}
 		}
 	}
@@ -253,6 +256,88 @@ func TestDeleteConfirmBoxAndVisualPolish(t *testing.T) {
 	for i, line := range strings.Split(footer, "\n") {
 		if got := lipgloss.Width(line); got != wantWidth {
 			t.Errorf("delete confirm line %d: got width %d, want %d\n%s", i, got, wantWidth, footer)
+		}
+	}
+}
+
+func TestAgentDisplayNameAndTitle(t *testing.T) {
+	if got := agentDisplayName(".opencode-wrapp"); got != "opencode" {
+		t.Errorf("got %q, want %q", got, "opencode")
+	}
+	if got := agentDisplayName(".claude-wrapped"); got != "claude" {
+		t.Errorf("got %q, want %q", got, "claude")
+	}
+	if got := agentDisplayName("zsh"); got != "zsh" {
+		t.Errorf("got %q, want %q", got, "zsh")
+	}
+
+	parent := "/Users/test/projects/augtheo/gwn/main"
+	cases := []struct {
+		name  string
+		agent scanner.AgentWindow
+		want  string
+	}{
+		{"oc-title", scanner.AgentWindow{Name: ".opencode-wrapp", Title: "OC | Fix layout"}, "Fix layout"},
+		{"oc-fallback", scanner.AgentWindow{Name: ".opencode-wrapp", Title: "OC"}, "opencode"},
+		{"redundant-shell-path", scanner.AgentWindow{Name: "zsh", Title: ".../augtheo/gwn/main"}, "shell"},
+		{"subdir-shell-path", scanner.AgentWindow{Name: "zsh", Title: ".../gwn/main/internal/ui"}, ".../gwn/main/internal/ui"},
+	}
+	for _, tc := range cases {
+		if got := agentTitle(tc.agent, parent, 40); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestAgentRowAlignmentAndDynamicStateColumn(t *testing.T) {
+	ws := []scanner.Workspace{
+		{
+			Name:   "gwn",
+			Path:   "/tmp/augtheo/gwn",
+			Type:   scanner.TypeGitRepo,
+			IsBare: true,
+			Worktrees: []scanner.WorktreeInfo{
+				{
+					Path:       "/tmp/augtheo/gwn/main",
+					Branch:     "main",
+					HasSession: true,
+					Agents: []scanner.AgentWindow{
+						{Name: ".opencode-wrapp", Title: "OC | Task one"},
+						{Name: "very-long-agent-name-that-exceeds-col", Title: "Task two"},
+						{Name: "zsh", Title: ".../augtheo/gwn/main"},
+					},
+				},
+			},
+		},
+	}
+
+	m := New(&config.Config{VimMode: true}, &state.State{}, ws)
+	m.width = 90
+	m.height = 24
+	m.activeView = true
+	m.refilter()
+
+	wantRowW := m.inputWidth()
+	for i := range m.filtered {
+		row := m.renderItem(i)
+		if got := lipgloss.Width(row); got != wantRowW {
+			t.Errorf("row %d (no state): got width %d, want %d\n%s", i, got, wantRowW, row)
+		}
+	}
+	if row1 := m.renderItem(1); strings.Contains(row1, ".opencode-wrapp") || !strings.Contains(row1, "opencode") {
+		t.Errorf("expected normalized opencode label, got:\n%s", row1)
+	}
+	if row3 := m.renderItem(3); strings.Contains(row3, ".../augtheo/gwn/main") || !strings.Contains(row3, "shell") {
+		t.Errorf("expected shell fallback for redundant cwd title, got:\n%s", row3)
+	}
+
+	ws[0].Worktrees[0].Agents[0].State = scanner.ClaudeStateRunning
+	m.all = ws
+	m.refilter()
+	for i := range m.filtered {
+		row := m.renderItem(i)
+		if got := lipgloss.Width(row); got != wantRowW {
+			t.Errorf("row %d (with state): got width %d, want %d\n%s", i, got, wantRowW, row)
 		}
 	}
 }

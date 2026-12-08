@@ -41,9 +41,6 @@ var (
 	styleSessionActive = lipgloss.NewStyle().
 				Foreground(colGreen)
 
-	styleSessionNone = lipgloss.NewStyle().
-				Foreground(colOverlay)
-
 	styleSpinner = lipgloss.NewStyle().
 			Foreground(colBlue)
 
@@ -79,7 +76,25 @@ var (
 			Foreground(colOverlay)
 
 	styleResource = lipgloss.NewStyle().
-			Foreground(colYellow)
+			Foreground(colOverlay)
+
+	styleResourceWarn = lipgloss.NewStyle().
+				Foreground(colYellow)
+
+	styleResourceHigh = lipgloss.NewStyle().
+				Foreground(colRed)
+
+	styleIconGit = lipgloss.NewStyle().
+			Foreground(colBlue)
+
+	styleIconMonorepo = lipgloss.NewStyle().
+				Foreground(colMauve)
+
+	styleIconDir = lipgloss.NewStyle().
+			Foreground(colSubtext)
+
+	styleTreeGuide = lipgloss.NewStyle().
+			Foreground(colSurface1)
 
 	styleClaudeWaiting = lipgloss.NewStyle().
 				Foreground(colGreen)
@@ -107,7 +122,7 @@ var (
 			PaddingLeft(1)
 
 	styleHintBorder = lipgloss.NewStyle().
-			Foreground(colOverlay)
+			Foreground(colSurface1)
 
 	styleHintKey = lipgloss.NewStyle().
 			Foreground(colBlue)
@@ -170,7 +185,6 @@ const (
 	iconDir      = ""
 	iconWorktree = ""
 	iconMonorepo = ""
-	iconDot      = "●"
 	iconDirty    = "*"
 	iconMerged   = "✓"
 	iconPushed   = "↑"

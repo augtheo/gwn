@@ -890,12 +890,11 @@ func (m Model) View() string {
 	}
 
 	var header strings.Builder
-	header.WriteString(styleTitle.PaddingBottom(0).Render("gwn") + "\n")
-	header.WriteString(" " + m.renderViewTabs() + "\n\n")
+	header.WriteString(styleTitle.PaddingBottom(0).Render("gwn") + "  " + m.renderViewTabs() + "\n")
 
 	inputBorder := styleInput
 	if m.cfg.VimMode && m.mode == modeNormal {
-		inputBorder = inputBorder.BorderForeground(colOverlay)
+		inputBorder = inputBorder.BorderForeground(colSurface1)
 	}
 	header.WriteString(inputBorder.Width(m.inputWidth()).Render(m.input.View()) + "\n")
 
@@ -1548,7 +1547,7 @@ func (m Model) listHeight() int {
 }
 
 func (m Model) listHeightForFooter(footerLines int) int {
-	h := m.height - 8 - footerLines
+	h := m.height - 6 - footerLines
 	if h < 1 {
 		h = 1
 	}
@@ -1639,6 +1638,62 @@ func renderHighlighted(text string, matches map[int]bool, baseStyle, matchStyle 
 	return b.String()
 }
 
+func renderFlatWorktreeLabel(label string, slashPos int, matches map[int]bool, repoStyle, sepStyle, branchStyle, matchStyle lipgloss.Style) string {
+	var b strings.Builder
+	var run strings.Builder
+	curKind := -1
+	styleFor := func(kind int) lipgloss.Style {
+		switch kind {
+		case 0:
+			return matchStyle
+		case 1:
+			return repoStyle
+		case 2:
+			return sepStyle
+		default:
+			return branchStyle
+		}
+	}
+	flush := func() {
+		if run.Len() == 0 {
+			return
+		}
+		b.WriteString(styleFor(curKind).Render(run.String()))
+		run.Reset()
+	}
+	for byteIdx, r := range label {
+		kind := 3
+		switch {
+		case matches[byteIdx]:
+			kind = 0
+		case byteIdx < slashPos:
+			kind = 1
+		case byteIdx < slashPos+3:
+			kind = 2
+		}
+		if kind != curKind {
+			flush()
+			curKind = kind
+		}
+		run.WriteRune(r)
+	}
+	flush()
+	return b.String()
+}
+
+func (m Model) anyVisibleAgentHasState() bool {
+	for _, item := range m.filtered {
+		if item.agentIdx < 0 {
+			continue
+		}
+		agents := m.agentsFor(item)
+		if item.agentIdx < len(agents) && agents[item.agentIdx].State != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (m Model) renderItem(i int) string {
 	item := m.filtered[i]
 	selected := i == m.cursor
@@ -1662,7 +1717,10 @@ func (m Model) renderItem(i int) string {
 
 	rowW := m.inputWidth()
 	matchStyle := withBg(styleMatch, rowBg)
-	treeStyle := withBg(styleDim, rowBg)
+	treeStyle := withBg(styleTreeGuide, rowBg)
+	if selected || inVisual {
+		treeStyle = withBg(styleDim, rowBg)
+	}
 
 	if item.agentIdx >= 0 {
 		agents := m.agentsFor(item)
@@ -1675,7 +1733,11 @@ func (m Model) renderItem(i int) string {
 			baseStyle = baseStyle.Foreground(colText)
 		}
 
-		nameCol, stateCol := 12, 10
+		nameCol := 12
+		stateCol := 0
+		if m.anyVisibleAgentHasState() {
+			stateCol = 10
+		}
 		rightMargin := 1
 		bodyWidth := rowW - nameCol - stateCol - rightMargin
 
@@ -1684,23 +1746,32 @@ func (m Model) renderItem(i int) string {
 			guide = "└─ "
 		}
 		indent := "   "
-		icon := m.agentIcon()
-		prefixW := 1 + len(indent) + lipgloss.Width(guide) + lipgloss.Width(icon)
+		renderedIcon := m.renderAgentIcon(agent.State, rowBg)
+		prefixW := 1 + len(indent) + lipgloss.Width(guide) + lipgloss.Width(renderedIcon)
 		maxTitle := bodyWidth - prefixW
 		if maxTitle < 1 {
 			maxTitle = 1
 		}
-		title := agentTitle(agent, maxTitle)
+		parentPath := ws.Path
+		if item.wtIdx >= 0 && item.wtIdx < len(ws.Worktrees) {
+			parentPath = ws.Worktrees[item.wtIdx].Path
+		}
+		title := agentTitle(agent, parentPath, maxTitle)
 		usedW := prefixW + lipgloss.Width(title)
 
 		left := accent +
 			baseStyle.Render(indent) +
 			treeStyle.Render(guide) +
-			baseStyle.Render(icon+title) +
+			renderedIcon +
+			baseStyle.Render(title) +
 			bgSpaces(bodyWidth-usedW, rowBg)
 
-		label := withBg(styleAgentName, rowBg).Render(padLeft(" "+agent.Name, nameCol))
-		state := padLeftBg(m.renderAgentState(agent.State, rowBg), stateCol, rowBg)
+		displayName := truncateString(agentDisplayName(agent.Name), nameCol-1)
+		label := withBg(styleAgentName, rowBg).Render(padLeft(" "+displayName, nameCol))
+		state := ""
+		if stateCol > 0 {
+			state = padLeftBg(m.renderAgentState(agent.State, rowBg), stateCol, rowBg)
+		}
 		return left + label + state + bgSpaces(rightMargin, rowBg)
 	}
 
@@ -1713,6 +1784,7 @@ func (m Model) renderItem(i int) string {
 
 		label := wt.Branch
 		wtIcon := m.worktreeIcon()
+		wtIconStyle := withBg(styleIconGit, rowBg)
 		slashPos := -1
 		isFlat := m.activeView || item.parentIdx < 0
 		if isFlat {
@@ -1720,6 +1792,7 @@ func (m Model) renderItem(i int) string {
 			slashPos = len(ws.Name)
 			if ws.IsMonorepo {
 				wtIcon = m.monorepoIcon()
+				wtIconStyle = withBg(styleIconMonorepo, rowBg)
 			}
 		}
 
@@ -1732,7 +1805,7 @@ func (m Model) renderItem(i int) string {
 		prefixW := 1
 		prefix.WriteString(accent)
 		if isFlat {
-			prefix.WriteString(baseStyle.Render(" " + wtIcon))
+			prefix.WriteString(wtIconStyle.Render(" " + wtIcon))
 			prefixW += 1 + lipgloss.Width(wtIcon)
 		} else {
 			guide := "└─ "
@@ -1741,7 +1814,7 @@ func (m Model) renderItem(i int) string {
 			}
 			prefix.WriteString(baseStyle.Render(" "))
 			prefix.WriteString(treeStyle.Render(guide))
-			prefix.WriteString(baseStyle.Render(wtIcon))
+			prefix.WriteString(wtIconStyle.Render(wtIcon))
 			prefixW += 1 + lipgloss.Width(guide) + lipgloss.Width(wtIcon)
 		}
 
@@ -1750,7 +1823,14 @@ func (m Model) renderItem(i int) string {
 			label = truncateString(label, maxLabel)
 		}
 		usedW := prefixW + lipgloss.Width(label)
-		renderedLabel := renderHighlighted(label, matchIndexSet(item.matchIdx, slashPos), baseStyle, matchStyle)
+		var renderedLabel string
+		if isFlat {
+			repoStyle := withBg(lipgloss.NewStyle().Foreground(colText).Bold(true), rowBg)
+			sepStyle := withBg(styleDim, rowBg)
+			renderedLabel = renderFlatWorktreeLabel(label, slashPos, matchIndexSet(item.matchIdx, slashPos), repoStyle, sepStyle, baseStyle, matchStyle)
+		} else {
+			renderedLabel = renderHighlighted(label, matchIndexSet(item.matchIdx, slashPos), baseStyle, matchStyle)
+		}
 
 		return prefix.String() + renderedLabel + bgSpaces(bodyWidth-usedW, rowBg) + trailingBlock + bgSpaces(rightMargin, rowBg)
 	}
@@ -1761,6 +1841,7 @@ func (m Model) renderItem(i int) string {
 	}
 
 	icon := m.icon(ws)
+	iconStyle := withBg(m.iconStyle(ws), rowBg)
 	expandHint := ""
 	if !m.activeView && canExpand(ws) {
 		if m.expanded[ws.Path] {
@@ -1795,7 +1876,7 @@ func (m Model) renderItem(i int) string {
 	renderedName := renderHighlighted(name, matchIndexSet(item.matchIdx, -1), baseStyle, matchStyle)
 
 	return accent +
-		baseStyle.Render(" "+icon) +
+		iconStyle.Render(" "+icon) +
 		renderedName +
 		baseStyle.Render(expandHint) +
 		bgSpaces(bodyWidth-usedW, rowBg) +
@@ -1834,14 +1915,13 @@ const (
 	colPushed = 2
 	colAge    = 10
 	colUsage  = 10
-	colDot    = 2
 	colClaude = 2
 )
 
-// renderStatusBlock renders the fixed-width badge/age/usage/session/claude
-// block shared by workspace rows and worktree rows (see column widths
-// above). spinning overrides the session dot with a busy spinner frame,
-// e.g. while a fetch or review import is running against this row.
+// renderStatusBlock renders the fixed-width badge/age/usage/claude block
+// shared by workspace rows and worktree rows (see column widths above).
+// spinning overrides the trailing slot with a busy spinner frame, e.g. while
+// a fetch or review import is running against this row.
 func (m Model) renderStatusBlock(dirty, mergedLocal, pushedRemote bool, lastCommit time.Time,
 	hasSession bool, memoryBytes uint64, cpuPercent float64, claudeState scanner.ClaudeState, spinning bool, rowBg lipgloss.Color) string {
 	dirtyCol := ""
@@ -1860,27 +1940,45 @@ func (m Model) renderStatusBlock(dirty, mergedLocal, pushedRemote bool, lastComm
 	if !lastCommit.IsZero() {
 		ageCol = withBg(styleLastCommit, rowBg).Render(" " + humanizeSince(lastCommit))
 	}
-	dotCol := withBg(styleSessionNone, rowBg).Render(" " + iconDot)
-	if hasSession {
-		dotCol = withBg(styleSessionActive, rowBg).Render(" " + iconDot)
-	}
+	claudeCol := m.renderClaudeHint(hasSession, claudeState, rowBg)
 	if spinning {
-		dotCol = withBg(styleSpinner, rowBg).Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
+		claudeCol = withBg(styleSpinner, rowBg).Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
 	}
 	return padLeftBg(dirtyCol, colDirty, rowBg) +
 		padLeftBg(mergedCol, colMerged, rowBg) +
 		padLeftBg(pushedCol, colPushed, rowBg) +
 		padLeftBg(ageCol, colAge, rowBg) +
 		padLeftBg(m.renderResourceUsage(hasSession, memoryBytes, cpuPercent, rowBg), colUsage, rowBg) +
-		padLeftBg(dotCol, colDot, rowBg) +
-		padLeftBg(m.renderClaudeHint(hasSession, claudeState, rowBg), colClaude, rowBg)
+		padLeftBg(claudeCol, colClaude, rowBg)
 }
 
 func (m Model) renderResourceUsage(hasSession bool, memoryBytes uint64, cpuPercent float64, rowBg lipgloss.Color) string {
 	if !hasSession || (memoryBytes == 0 && cpuPercent == 0) {
 		return ""
 	}
-	return withBg(styleResource, rowBg).Render(fmt.Sprintf(" %s %.0f%%", humanizeBytes(memoryBytes), cpuPercent))
+	const (
+		memWarn = 1 << 30
+		memHigh = 4 << 30
+		cpuWarn = 50.0
+		cpuHigh = 100.0
+	)
+	style := styleResource
+	switch {
+	case memoryBytes >= memHigh || cpuPercent >= cpuHigh:
+		style = styleResourceHigh
+	case memoryBytes >= memWarn || cpuPercent >= cpuWarn:
+		style = styleResourceWarn
+	}
+	var text string
+	switch {
+	case cpuPercent < 0.5:
+		text = " " + humanizeBytes(memoryBytes)
+	case memoryBytes == 0:
+		text = fmt.Sprintf(" %.0f%%", cpuPercent)
+	default:
+		text = fmt.Sprintf(" %s %.0f%%", humanizeBytes(memoryBytes), cpuPercent)
+	}
+	return withBg(style, rowBg).Render(text)
 }
 
 func humanizeBytes(bytes uint64) string {
@@ -1901,6 +1999,17 @@ func humanizeBytes(bytes uint64) string {
 	return fmt.Sprintf("%dB", bytes)
 }
 
+func (m Model) renderAgentIcon(state scanner.ClaudeState, rowBg lipgloss.Color) string {
+	switch state {
+	case scanner.ClaudeStateRunning:
+		return withBg(styleAgentWorking, rowBg).Render(spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " ")
+	case scanner.ClaudeStateAttention:
+		return withBg(styleAgentBlocked, rowBg).Render(iconClaudeAttention + " ")
+	default:
+		return withBg(styleAgentIdle, rowBg).Render(m.agentIcon())
+	}
+}
+
 // renderAgentState renders an agent window's state as a coloured word using
 // Herd's vocabulary: "working" (green, actively processing) with a spinner,
 // "idle" (grey, done — your turn), "blocked" (red, needs input). Returns ""
@@ -1918,16 +2027,62 @@ func (m Model) renderAgentState(state scanner.ClaudeState, rowBg lipgloss.Color)
 	}
 }
 
+// agentDisplayName normalizes Nix wrapper binary names (e.g. ".opencode-wrapp",
+// ".claude-wrapped") back to the underlying tool name.
+func agentDisplayName(name string) string {
+	if strings.HasPrefix(name, ".") {
+		if idx := strings.Index(name, "-wrapp"); idx > 1 {
+			return name[1:idx]
+		}
+	}
+	return name
+}
+
+func isShellName(name string) bool {
+	switch strings.ToLower(name) {
+	case "zsh", "bash", "fish", "sh", "nu", "nushell":
+		return true
+	}
+	return false
+}
+
+func isRedundantPathTitle(title, parentPath string) bool {
+	if parentPath == "" {
+		return false
+	}
+	var trimmed string
+	switch {
+	case strings.HasPrefix(title, ".../"):
+		trimmed = strings.TrimPrefix(title, "...")
+	case strings.HasPrefix(title, "…/"):
+		trimmed = strings.TrimPrefix(title, "…")
+	case strings.HasPrefix(title, "~/"):
+		trimmed = strings.TrimPrefix(title, "~")
+	case strings.HasPrefix(title, "/"):
+		trimmed = title
+	default:
+		return false
+	}
+	cleanParent := filepath.Clean(parentPath)
+	cleanTrimmed := filepath.Clean(trimmed)
+	return cleanParent == cleanTrimmed || strings.HasSuffix(cleanParent, cleanTrimmed)
+}
+
 // agentTitle returns the text to display as an agent row's main element: the
 // title the agent gave its window (opencode writes "OC | <task>"; the "OC |"
-// prefix is stripped), truncated to fit max cells, with the window name as a
-// fallback when the title is uninformative (bare "OC"/"OpenCode", empty, or
-// just the name itself).
-func agentTitle(agent scanner.AgentWindow, max int) string {
+// prefix is stripped), truncated to fit max cells, falling back to a clean
+// label when the title is uninformative or repeats the parent worktree path.
+func agentTitle(agent scanner.AgentWindow, parentPath string, max int) string {
+	displayName := agentDisplayName(agent.Name)
+	fallback := displayName
+	if isShellName(displayName) {
+		fallback = "shell"
+	}
 	title := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(agent.Title), "OC |"))
-	if title == "" || strings.EqualFold(title, agent.Name) ||
-		strings.EqualFold(title, "opencode") || strings.EqualFold(title, "OC") {
-		return agent.Name
+	if title == "" || strings.EqualFold(title, agent.Name) || strings.EqualFold(title, displayName) ||
+		strings.EqualFold(title, "opencode") || strings.EqualFold(title, "OC") ||
+		isRedundantPathTitle(title, parentPath) {
+		return truncateString(fallback, max)
 	}
 	return truncateString(title, max)
 }
@@ -2191,7 +2346,7 @@ func (m Model) icon(ws scanner.Workspace) string {
 		if !m.cfg.NerdFontIcons {
 			return "dir "
 		}
-		return iconDir + " "
+		return iconDir + "  "
 	}
 	if ws.IsMonorepo {
 		return m.monorepoIcon()
@@ -2200,19 +2355,29 @@ func (m Model) icon(ws scanner.Workspace) string {
 		if !m.cfg.NerdFontIcons {
 			return "bare "
 		}
-		return iconWorktree + " "
+		return iconWorktree + "  "
 	}
 	if !m.cfg.NerdFontIcons {
 		return "git "
 	}
-	return iconGit + " "
+	return iconGit + "  "
+}
+
+func (m Model) iconStyle(ws scanner.Workspace) lipgloss.Style {
+	if ws.Type != scanner.TypeGitRepo {
+		return styleIconDir
+	}
+	if ws.IsMonorepo {
+		return styleIconMonorepo
+	}
+	return styleIconGit
 }
 
 func (m Model) monorepoIcon() string {
 	if !m.cfg.NerdFontIcons {
 		return "mono "
 	}
-	return iconMonorepo + " "
+	return iconMonorepo + "  "
 }
 
 // worktreeIcon returns the icon prefix for a linked worktree row (a checked
@@ -2222,7 +2387,7 @@ func (m Model) worktreeIcon() string {
 	if !m.cfg.NerdFontIcons {
 		return "wt "
 	}
-	return iconWorktree + " "
+	return iconWorktree + "  "
 }
 
 // agentIcon returns the icon prefix for an agent window sub-row.
