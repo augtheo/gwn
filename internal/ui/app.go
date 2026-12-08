@@ -139,9 +139,9 @@ type Model struct {
 	branchLoading    bool
 	branchSource     branchSourceFilter
 
-	cloningRepo     bool
-	cloneMonorepo   bool
-	cloneInProgress string
+	cloningRepo   bool
+	cloneMonorepo bool
+	busyStatus    string
 
 	confirmingDelete bool
 	deleteTargets    []deleteTarget
@@ -264,8 +264,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				repoPath := m.createRepoPath
 				base := m.forkBase
+				baseLabel := m.forkBaseLabel()
 				m.cancelCreateWorktree()
-				return m, m.createWorktreeFrom(repoPath, branch, base)
+				return m, m.startBusy(fmt.Sprintf("creating %s from %s...", branch, baseLabel), m.createWorktreeFrom(repoPath, branch, base))
 			default:
 				var cmd tea.Cmd
 				m.input, cmd = m.input.Update(msg)
@@ -295,9 +296,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				opts := scanner.CloneOptions{Monorepo: m.cloneMonorepo}
 				m.cancelCloneRepo()
-				m.cloneInProgress = src
-				m.spinnerFrame = 0
-				return m, tea.Batch(m.cloneRepo(src, opts), spinnerTick())
+				return m, m.startBusy("cloning "+src+"...", m.cloneRepo(src, opts))
 			default:
 				var cmd tea.Cmd
 				m.input, cmd = m.input.Update(msg)
@@ -310,7 +309,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "y", "enter":
 				targets := m.deleteTargets
 				m.cancelDelete()
-				return m, m.executeDelete(targets)
+				return m, m.startBusy(deleteBusyLabel(targets), m.executeDelete(targets))
 			default:
 				m.cancelDelete()
 				return m, nil
@@ -383,6 +382,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case worktreeCreatedMsg:
+		m.busyStatus = ""
 		if msg.err != nil {
 			m.err = msg.err
 			return m, nil
@@ -397,7 +397,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case repoClonedMsg:
-		m.cloneInProgress = ""
+		m.busyStatus = ""
 		if msg.err != nil {
 			m.err = msg.err
 			return m, nil
@@ -434,6 +434,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case bulkDeletedMsg:
+		m.busyStatus = ""
 		m.err = joinErrs(msg.errs)
 		for _, p := range msg.removedPaths {
 			m.removeWorkspace(p)
@@ -464,6 +465,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case prCheckedOutMsg:
+		m.busyStatus = ""
 		if msg.err != nil {
 			m.err = msg.err
 			return m, nil
@@ -477,6 +479,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.pruningPRs = 0
+		m.busyStatus = ""
 		if len(msg.targets) == 0 {
 			return m, nil
 		}
@@ -497,14 +500,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds := []tea.Cmd{resourceUsageTick()}
 		// Kick the spinner loop when a running agent first appears and no
 		// other loader is already driving it, so its spinner animates.
-		if !wasRunning && m.anyAgentRunning() &&
-			len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading && !m.importingReview && m.cloneInProgress == "" {
+		if !wasRunning && m.anyAgentRunning() && !m.anyLoaderActive() {
 			cmds = append(cmds, spinnerTick())
 		}
 		return m, tea.Batch(cmds...)
 
 	case spinnerTickMsg:
-		if len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading && !m.importingReview && m.cloneInProgress == "" && !m.anyAgentRunning() {
+		if !m.anyLoaderActive() && !m.anyAgentRunning() {
 			return m, nil
 		}
 		m.spinnerFrame++
@@ -818,9 +820,9 @@ func (m Model) View() string {
 	switch {
 	case m.err != nil:
 		b.WriteString(lipgloss.NewStyle().Foreground(colRed).Render("  error: "+m.err.Error()) + "\n")
-	case m.cloneInProgress != "":
+	case m.busyStatus != "":
 		frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
-		b.WriteString(" " + styleSpinner.Render(frame) + styleHints.Render("cloning "+m.cloneInProgress+"..."))
+		b.WriteString(" " + styleSpinner.Render(frame) + styleHints.Render(m.busyStatus))
 	case m.forkingWorktree:
 		b.WriteString(styleHints.Render("enter: fork from " + m.forkBaseLabel() + "  esc: cancel"))
 	case m.creatingWorktree:
@@ -1595,7 +1597,25 @@ func (m Model) confirmPickBranch() (tea.Model, tea.Cmd) {
 	}
 	repoPath := m.createRepoPath
 	m.cancelCreateWorktree()
-	return m, m.createWorktree(repoPath, branch)
+	return m, m.startBusy(fmt.Sprintf("creating worktree %s...", branch), m.createWorktree(repoPath, branch))
+}
+
+func (m *Model) startBusy(label string, cmd tea.Cmd) tea.Cmd {
+	m.busyStatus = label
+	m.spinnerFrame = 0
+	return tea.Batch(cmd, spinnerTick())
+}
+
+func (m Model) anyLoaderActive() bool {
+	return len(m.fetchingPaths) > 0 || m.prLoading || m.branchLoading ||
+		m.importingReview || m.busyStatus != ""
+}
+
+func deleteBusyLabel(targets []deleteTarget) string {
+	if len(targets) == 1 {
+		return "deleting " + targets[0].label + "..."
+	}
+	return fmt.Sprintf("deleting %d items...", len(targets))
 }
 
 func (m *Model) startForkSelectedBranch() {
@@ -2134,7 +2154,7 @@ func (m *Model) startPruneMerged() tea.Cmd {
 	m.pruningPRs++
 	token := m.pruningPRs
 
-	return func() tea.Msg {
+	return m.startBusy("checking merged PRs...", func() tea.Msg {
 		var all []deleteTarget
 		all = append(all, immediate...)
 		for _, pr := range prs {
@@ -2143,7 +2163,7 @@ func (m *Model) startPruneMerged() tea.Cmd {
 			}
 		}
 		return pruneReadyMsg{token: token, targets: all}
-	}
+	})
 }
 
 // refreshWorkspace re-detects the workspace at path (branch + worktree list)
@@ -2734,7 +2754,7 @@ func (m Model) confirmPickPR() (tea.Model, tea.Cmd) {
 	pr := m.prFiltered[m.prCursor]
 	repoPath := m.prRepoPath
 	m.cancelPickPR()
-	return m, m.checkoutPR(repoPath, pr.Number)
+	return m, m.startBusy(fmt.Sprintf("checking out PR #%d...", pr.Number), m.checkoutPR(repoPath, pr.Number))
 }
 
 func (m Model) loadPRs(repoPath string) tea.Cmd {
