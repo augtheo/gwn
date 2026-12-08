@@ -834,6 +834,35 @@ func (m Model) inputWidth() int {
 	return w
 }
 
+func (m Model) listContentWidth() int {
+	w := m.inputWidth() - 1
+	if w < 10 {
+		w = 10
+	}
+	return w
+}
+
+func (m Model) listTitle() string {
+	switch {
+	case m.pickingSparseDirs:
+		return "sparse directories"
+	case m.forkingWorktree:
+		return "fork branch"
+	case m.creatingWorktree:
+		return "branches"
+	case m.cloningRepo:
+		return "clone repository"
+	case m.pickingPR:
+		return "pull requests"
+	case m.pickingAgent:
+		return "launch agent"
+	case m.activeView:
+		return "active"
+	default:
+		return "workspaces"
+	}
+}
+
 func (m Model) View() string {
 	if m.quitting {
 		return ""
@@ -847,57 +876,90 @@ func (m Model) View() string {
 	if m.cfg.VimMode && m.mode == modeNormal {
 		inputBorder = inputBorder.BorderForeground(colOverlay)
 	}
-	header.WriteString(inputBorder.Width(m.inputWidth()).Render(m.input.View()) + "\n\n")
+	header.WriteString(inputBorder.Width(m.inputWidth()).Render(m.input.View()) + "\n")
 
 	footer := m.renderFooter()
 	footerLines := strings.Count(footer, "\n") + 1
+	bodyHeight := m.listHeightForFooter(footerLines)
 
 	var body strings.Builder
 	switch {
 	case m.pickingSparseDirs:
 		if s := m.renderSparseDirList(); s != "" {
-			body.WriteString(s + "\n")
+			body.WriteString(s)
 		}
 	case m.forkingWorktree:
 		line := styleHints.Render(" creating new branch from " + m.forkBaseLabel())
 		if m.sparseCheckout {
 			line += " " + styleSessionActive.Render("[sparse]")
 		}
-		body.WriteString(line + "\n")
+		body.WriteString(line)
 	case m.creatingWorktree:
 		if s := m.renderBranchList(); s != "" {
-			body.WriteString(s + "\n")
+			body.WriteString(s)
 		}
 	case m.cloningRepo:
-		body.WriteString(m.renderCloneForm() + "\n")
+		body.WriteString(m.renderCloneForm())
 	case m.pickingPR:
 		if s := m.renderPRList(); s != "" {
-			body.WriteString(s + "\n")
+			body.WriteString(s)
 		}
 	case m.pickingAgent:
-		body.WriteString(m.renderAgentPicker() + "\n")
+		body.WriteString(m.renderAgentPicker())
 	case m.activeView && len(m.filtered) == 0:
-		body.WriteString(styleHints.Render(" no active worktrees — tab: back to all workspaces") + "\n")
+		body.WriteString(styleHints.Render(" no active worktrees — tab: back to all workspaces"))
 	default:
-		start, end := m.visibleRange(m.listHeightForFooter(footerLines))
+		start, end := m.visibleRange(bodyHeight)
 		for i := start; i < end && i < len(m.filtered); i++ {
-			body.WriteString(m.renderItem(i) + "\n")
+			if i > start {
+				body.WriteString("\n")
+			}
+			body.WriteString(m.renderItem(i))
 		}
 	}
 
-	headerStr := header.String()
-	bodyStr := body.String()
-	headerLines := strings.Count(headerStr, "\n")
-	bodyLines := strings.Count(bodyStr, "\n")
+	listBox := renderListBox(m.listTitle(), body.String(), m.inputWidth(), bodyHeight)
+	return header.String() + listBox + "\n" + footer
+}
 
-	pad := 1
-	if m.height > 0 {
-		if remaining := m.height - headerLines - bodyLines - footerLines; remaining > pad {
-			pad = remaining
-		}
+func renderListBox(title, body string, innerWidth, bodyHeight int) string {
+	if innerWidth < 12 {
+		innerWidth = 12
+	}
+	if bodyHeight < 1 {
+		bodyHeight = 1
 	}
 
-	return headerStr + bodyStr + strings.Repeat("\n", pad) + footer
+	top := styleHintBorder.Render("╭") +
+		renderBorderTitle(title, colSubtext, false, innerWidth) +
+		styleHintBorder.Render("╮")
+	bottom := styleHintBorder.Render("╰" + strings.Repeat("─", innerWidth) + "╯")
+	leftEdge := styleHintBorder.Render("│")
+	rightEdge := styleHintBorder.Render("│")
+
+	var rawLines []string
+	if body != "" {
+		rawLines = strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	}
+	if len(rawLines) > bodyHeight {
+		rawLines = rawLines[:bodyHeight]
+	}
+
+	clip := lipgloss.NewStyle().MaxWidth(innerWidth)
+	lines := make([]string, 0, bodyHeight+2)
+	lines = append(lines, top)
+	for i := 0; i < bodyHeight; i++ {
+		line := ""
+		if i < len(rawLines) {
+			line = rawLines[i]
+			if lipgloss.Width(line) > innerWidth {
+				line = clip.Render(line)
+			}
+		}
+		lines = append(lines, leftEdge+padRight(line, innerWidth)+rightEdge)
+	}
+	lines = append(lines, bottom)
+	return strings.Join(lines, "\n")
 }
 
 type keyHint struct {
@@ -1464,13 +1526,17 @@ func (m Model) renderItem(i int) string {
 		// shifts as the state text appears/disappears. Coloured parts stay
 		// outside the styled body so ANSI codes can't skew width math.
 		nameCol, stateCol := 12, 10
+		rowW := m.listContentWidth()
 		state := m.renderAgentState(agent.State)
-		body := "      " + m.agentIcon() + agentTitle(agent, m.width-4-lipgloss.Width("      "+m.agentIcon())-nameCol-stateCol)
-		// Leave the name and state columns outside the styled body; the style's
-		// Width pads the title out so all rows end at the same right edge.
-		bodyWidth := m.width - 4 - nameCol - stateCol
-		if bodyWidth < lipgloss.Width(body) {
-			bodyWidth = lipgloss.Width(body)
+		bodyWidth := rowW - nameCol - stateCol
+		prefix := "      " + m.agentIcon()
+		maxTitle := bodyWidth - 3 - lipgloss.Width(prefix) // 3 = styleWorktree* PaddingLeft
+		if maxTitle < 1 {
+			maxTitle = 1
+		}
+		body := prefix + agentTitle(agent, maxTitle)
+		if minW := lipgloss.Width(body) + 3; bodyWidth < minW {
+			bodyWidth = minW
 		}
 		// Right-align the name into its column, then the state into its own.
 		label := styleAgentName.Render(padLeft(" "+agent.Name, nameCol))
@@ -1499,9 +1565,12 @@ func (m Model) renderItem(i int) string {
 		body := "   " + wtIcon + label
 		trailingBlock := m.renderStatusBlock(wt.Dirty, wt.MergedLocal, wt.PushedRemote, wt.LastCommit,
 			wt.HasSession, wt.MemoryBytes, wt.CPUPercent, wt.ClaudeState, m.importingReview && selected)
-		bodyWidth := m.width - 4 - lipgloss.Width(trailingBlock)
-		if bodyWidth < lipgloss.Width(body) {
-			bodyWidth = lipgloss.Width(body)
+		bodyWidth := m.listContentWidth() - lipgloss.Width(trailingBlock)
+		if maxBody := bodyWidth - 3; maxBody > 1 && lipgloss.Width(body) > maxBody {
+			body = truncateString(body, maxBody)
+		}
+		if minW := lipgloss.Width(body) + 3; bodyWidth < minW {
+			bodyWidth = minW
 		}
 		switch {
 		case selected:
@@ -1543,9 +1612,12 @@ func (m Model) renderItem(i int) string {
 		ws.HasSession, ws.MemoryBytes, ws.CPUPercent, ws.ClaudeState, m.fetchingPaths[ws.Path])
 
 	trailing := lipgloss.Width(branch) + lipgloss.Width(trailingBlock)
-	bodyWidth := m.width - 2 - trailing
-	if bodyWidth < lipgloss.Width(body) {
-		bodyWidth = lipgloss.Width(body)
+	bodyWidth := m.listContentWidth() - trailing
+	if maxBody := bodyWidth - 1; maxBody > 1 && lipgloss.Width(body) > maxBody {
+		body = truncateString(body, maxBody)
+	}
+	if minW := lipgloss.Width(body) + 1; bodyWidth < minW {
+		bodyWidth = minW
 	}
 	switch {
 	case selected:

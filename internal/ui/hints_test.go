@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/augtheo/gwn/internal/config"
+	"github.com/augtheo/gwn/internal/scanner"
 	"github.com/augtheo/gwn/internal/state"
 	"github.com/charmbracelet/lipgloss"
 )
@@ -144,6 +145,51 @@ func TestStatusBoxStacksAboveHints(t *testing.T) {
 		out := m.View()
 		if lines := strings.Count(out, "\n") + 1; lines != m.height {
 			t.Errorf("%s: got %d lines, want %d", tc.name, lines, m.height)
+		}
+	}
+}
+
+func TestListBoxWrapsItemsCleanly(t *testing.T) {
+	ws := []scanner.Workspace{
+		{
+			Name:       "very-long-workspace-name-for-testing-truncation",
+			Path:       "/tmp/very-long-workspace-name-for-testing-truncation",
+			Type:       scanner.TypeGitRepo,
+			Branch:     "feature/long-branch-name",
+			HasSession: true,
+			Worktrees: []scanner.WorktreeInfo{
+				{
+					Path:       "/tmp/very-long-workspace-name-for-testing-truncation/main",
+					Branch:     "main",
+					HasSession: true,
+					Agents: []scanner.AgentWindow{
+						{Name: "opencode", Title: "OC | Implement bordered list box"},
+					},
+				},
+			},
+		},
+	}
+
+	for _, active := range []bool{true, false} {
+		for _, w := range []int{60, 100} {
+			m := New(&config.Config{VimMode: true}, &state.State{}, ws)
+			m.width = w
+			m.height = 24
+			m.activeView = active
+			m.refilter()
+
+			out := m.View()
+			lines := strings.Split(out, "\n")
+			if len(lines) != m.height {
+				t.Fatalf("active=%v width=%d: got %d lines, want %d\n%s", active, w, len(lines), m.height, out)
+			}
+			wantWidth := m.inputWidth() + 2
+			// Lines 3..end are input box, list box, and footer boxes.
+			for i := 3; i < len(lines); i++ {
+				if got := lipgloss.Width(lines[i]); got != wantWidth {
+					t.Errorf("active=%v width=%d line %d: got width %d, want %d\n%s", active, w, i, got, wantWidth, lines[i])
+				}
+			}
 		}
 	}
 }
