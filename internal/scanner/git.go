@@ -30,7 +30,8 @@ type Workspace struct {
 	Worktrees []WorktreeInfo
 	// IsBare is true for the <repo>/.bare container layout, where Path itself
 	// holds no working tree — only its Worktrees are actually checked out.
-	IsBare bool
+	IsBare     bool
+	IsMonorepo bool
 	// set after reconcile with state
 	TmuxSession string
 	HasSession  bool
@@ -353,6 +354,8 @@ func RemoveWorktree(repoPath, worktreePath string) error {
 		gitDir = dir
 	}
 
+	_ = exec.Command("git", "-C", worktreePath, "fsmonitor--daemon", "stop").Run()
+
 	out, err := exec.Command("git", "-C", gitDir, "worktree", "remove", worktreePath).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git worktree remove: %s", cleanGitOutput(out, err))
@@ -369,18 +372,22 @@ func RemoveWorktree(repoPath, worktreePath string) error {
 // are expected to have already surfaced any dirty/unpushed worktrees to the
 // user for confirmation, since this proceeds regardless.
 func RemoveWorkspace(ws Workspace) error {
+	gitDir := ws.Path
+	if dir, ok := bareGitDir(ws.Path); ok {
+		gitDir = dir
+	}
 	for _, wt := range ws.Worktrees {
+		_ = exec.Command("git", "-C", wt.Path, "fsmonitor--daemon", "stop").Run()
 		if wt.Path == ws.Path {
 			continue // the main worktree is removed along with ws.Path itself
-		}
-		gitDir := ws.Path
-		if dir, ok := bareGitDir(ws.Path); ok {
-			gitDir = dir
 		}
 		out, err := exec.Command("git", "-C", gitDir, "worktree", "remove", "--force", wt.Path).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("git worktree remove --force %s: %s", wt.Path, cleanGitOutput(out, err))
 		}
+	}
+	if ws.Type == TypeGitRepo {
+		_ = exec.Command("git", "-C", gitDir, "maintenance", "unregister").Run()
 	}
 	if err := os.RemoveAll(ws.Path); err != nil {
 		return fmt.Errorf("remove %s: %w", ws.Path, err)
@@ -611,11 +618,54 @@ func repoNameAndOwnerFromURL(url string) (name string, owner string) {
 	}
 }
 
+type CloneOptions struct {
+	Monorepo bool
+}
+
+var monorepoGitConfig = [][2]string{
+	{"core.repositoryformatversion", "1"},
+	{"extensions.worktreeConfig", "true"},
+	{"feature.manyFiles", "true"},
+	{"core.fsmonitor", "true"},
+	{"checkout.workers", "0"},
+	{"core.commitGraph", "true"},
+	{"fetch.writeCommitGraph", "true"},
+	{"gc.writeCommitGraph", "true"},
+	{"gwn.monorepo", "true"},
+}
+
+// OptimizeMonorepo writes repo-level performance git config (fsmonitor,
+// manyFiles, commitGraph, parallel checkout, worktreeConfig) and marks the
+// repo with gwn.monorepo=true. Background git maintenance is started on a
+// best-effort basis.
+func OptimizeMonorepo(repoPath string) error {
+	gitDir := repoPath
+	if dir, ok := bareGitDir(repoPath); ok {
+		gitDir = dir
+	}
+
+	for _, kv := range monorepoGitConfig {
+		if out, err := exec.Command("git", "-C", gitDir, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
+			return fmt.Errorf("git config %s: %s", kv[0], cleanGitOutput(out, err))
+		}
+	}
+
+	// Best-effort: scheduler backends (launchd/systemd/cron) may be unavailable
+	// in minimal or sandboxed environments.
+	_ = exec.Command("git", "-C", gitDir, "maintenance", "start").Run()
+	return nil
+}
+
+func isMonorepo(gitDir string) bool {
+	out, err := exec.Command("git", "-C", gitDir, "config", "--bool", "--get", "gwn.monorepo").Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
 // CloneBare clones url as a bare repo into <scanRoot>/<name>/.bare and fixes
 // up the origin fetch refspec so `git fetch` behaves normally afterward
 // (plain `git clone --bare` doesn't wire this up). It returns the new repo's
 // container path and the remote's default branch.
-func CloneBare(scanRoot, name, url string) (repoPath string, defaultBranch string, err error) {
+func CloneBare(scanRoot, name, url string, opts CloneOptions) (repoPath string, defaultBranch string, err error) {
 	repoPath = filepath.Join(scanRoot, name)
 	bareDir := filepath.Join(repoPath, ".bare")
 	if _, err := os.Stat(repoPath); err == nil {
@@ -626,7 +676,12 @@ func CloneBare(scanRoot, name, url string) (repoPath string, defaultBranch strin
 		return "", "", fmt.Errorf("mkdir %s: %w", repoPath, err)
 	}
 
-	if out, err := exec.Command("git", "clone", "--bare", url, bareDir).CombinedOutput(); err != nil {
+	cloneArgs := []string{"clone", "--bare"}
+	if opts.Monorepo {
+		cloneArgs = append(cloneArgs, "--filter=blob:none")
+	}
+	cloneArgs = append(cloneArgs, url, bareDir)
+	if out, err := exec.Command("git", cloneArgs...).CombinedOutput(); err != nil {
 		os.RemoveAll(repoPath)
 		return "", "", fmt.Errorf("git clone: %s", cleanGitOutput(out, err))
 	}
@@ -634,6 +689,11 @@ func CloneBare(scanRoot, name, url string) (repoPath string, defaultBranch strin
 	refspec := "+refs/heads/*:refs/remotes/origin/*"
 	if out, err := exec.Command("git", "-C", bareDir, "config", "remote.origin.fetch", refspec).CombinedOutput(); err != nil {
 		return "", "", fmt.Errorf("git config remote.origin.fetch: %s", cleanGitOutput(out, err))
+	}
+	if opts.Monorepo {
+		if err := OptimizeMonorepo(repoPath); err != nil {
+			return "", "", err
+		}
 	}
 	if out, err := exec.Command("git", "-C", bareDir, "fetch", "origin").CombinedOutput(); err != nil {
 		return "", "", fmt.Errorf("git fetch: %s", cleanGitOutput(out, err))
@@ -675,6 +735,7 @@ func detectWorkspace(path string) Workspace {
 	if bareDir, ok := bareGitDir(path); ok {
 		ws.Type = TypeGitRepo
 		ws.IsBare = true
+		ws.IsMonorepo = isMonorepo(bareDir)
 		ws.Worktrees = listWorktrees(bareDir)
 		return ws
 	}
@@ -686,6 +747,7 @@ func detectWorkspace(path string) Workspace {
 	}
 
 	ws.Type = TypeGitRepo
+	ws.IsMonorepo = isMonorepo(path)
 
 	// Get current branch
 	if head, err := repo.Head(); err == nil {

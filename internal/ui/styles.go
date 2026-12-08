@@ -130,6 +130,7 @@ const (
 	iconGit      = ""
 	iconDir      = ""
 	iconWorktree = ""
+	iconMonorepo = ""
 	iconDot      = "●"
 	iconDirty    = "*"
 	iconMerged   = "✓"

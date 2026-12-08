@@ -139,7 +139,9 @@ type Model struct {
 	branchLoading    bool
 	branchSource     branchSourceFilter
 
-	cloningRepo bool
+	cloningRepo     bool
+	cloneMonorepo   bool
+	cloneInProgress string
 
 	confirmingDelete bool
 	deleteTargets    []deleteTarget
@@ -249,6 +251,7 @@ func annotateWorktreesCmd(ws scanner.Workspace) tea.Cmd {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
+		m.err = nil
 		if m.forkingWorktree {
 			switch msg.String() {
 			case "esc", "ctrl+c":
@@ -282,13 +285,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "esc", "ctrl+c":
 				m.cancelCloneRepo()
 				return m, nil
+			case "tab":
+				m.cloneMonorepo = !m.cloneMonorepo
+				return m, nil
 			case "enter":
 				src := strings.TrimSpace(m.input.Value())
 				if src == "" {
 					return m, nil
 				}
+				opts := scanner.CloneOptions{Monorepo: m.cloneMonorepo}
 				m.cancelCloneRepo()
-				return m, m.cloneRepo(src)
+				m.cloneInProgress = src
+				m.spinnerFrame = 0
+				return m, tea.Batch(m.cloneRepo(src, opts), spinnerTick())
 			default:
 				var cmd tea.Cmd
 				m.input, cmd = m.input.Update(msg)
@@ -388,6 +397,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case repoClonedMsg:
+		m.cloneInProgress = ""
 		if msg.err != nil {
 			m.err = msg.err
 			return m, nil
@@ -395,7 +405,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.err = nil
 		cmd := m.refreshWorkspace(msg.repoPath)
 		m.beginWorktreePrompt(msg.repoPath, msg.repoName, msg.defaultBranch)
-		return m, cmd
+		m.branchLoading = true
+		m.spinnerFrame = 0
+		return m, tea.Batch(cmd, m.loadBranches(msg.repoPath))
 
 	case repoFetchedMsg:
 		delete(m.fetchingPaths, msg.repoPath)
@@ -486,13 +498,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Kick the spinner loop when a running agent first appears and no
 		// other loader is already driving it, so its spinner animates.
 		if !wasRunning && m.anyAgentRunning() &&
-			len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading && !m.importingReview {
+			len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading && !m.importingReview && m.cloneInProgress == "" {
 			cmds = append(cmds, spinnerTick())
 		}
 		return m, tea.Batch(cmds...)
 
 	case spinnerTickMsg:
-		if len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading && !m.importingReview && !m.anyAgentRunning() {
+		if len(m.fetchingPaths) == 0 && !m.prLoading && !m.branchLoading && !m.importingReview && m.cloneInProgress == "" && !m.anyAgentRunning() {
 			return m, nil
 		}
 		m.spinnerFrame++
@@ -787,6 +799,8 @@ func (m Model) View() string {
 		b.WriteString(styleHints.Render(" creating new branch from "+m.forkBaseLabel()) + "\n")
 	case m.creatingWorktree:
 		b.WriteString(m.renderBranchList() + "\n")
+	case m.cloningRepo:
+		b.WriteString(m.renderCloneForm() + "\n")
 	case m.pickingPR:
 		b.WriteString(m.renderPRList() + "\n")
 	case m.pickingAgent:
@@ -804,12 +818,15 @@ func (m Model) View() string {
 	switch {
 	case m.err != nil:
 		b.WriteString(lipgloss.NewStyle().Foreground(colRed).Render("  error: "+m.err.Error()) + "\n")
+	case m.cloneInProgress != "":
+		frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
+		b.WriteString(" " + styleSpinner.Render(frame) + styleHints.Render("cloning "+m.cloneInProgress+"..."))
 	case m.forkingWorktree:
 		b.WriteString(styleHints.Render("enter: fork from " + m.forkBaseLabel() + "  esc: cancel"))
 	case m.creatingWorktree:
 		b.WriteString(styleHints.Render("enter: checkout  ctrl+b: branch from selected  tab: " + m.branchSourceLabel() + "  esc: cancel"))
 	case m.cloningRepo:
-		b.WriteString(styleHints.Render("enter: clone  esc: cancel"))
+		b.WriteString(styleHints.Render("enter: clone  tab: toggle monorepo  esc: cancel"))
 	case m.confirmingDelete:
 		b.WriteString(m.renderDeleteConfirm())
 	case m.pickingPR:
@@ -910,12 +927,16 @@ func (m Model) renderItem(i int) string {
 	if item.wtIdx >= 0 {
 		wt := ws.Worktrees[item.wtIdx]
 		label := wt.Branch
+		wtIcon := m.worktreeIcon()
 		if m.activeView || item.parentIdx < 0 {
 			label = ws.Name + " / " + wt.Branch
+			if ws.IsMonorepo {
+				wtIcon = m.monorepoIcon()
+			}
 		}
 		// Plain text body first, coloured parts appended outside the style render
 		// to avoid ANSI codes inside a Width-constrained Render call.
-		body := "   " + m.worktreeIcon() + label
+		body := "   " + wtIcon + label
 		trailingBlock := m.renderStatusBlock(wt.Dirty, wt.MergedLocal, wt.PushedRemote, wt.LastCommit,
 			wt.HasSession, wt.MemoryBytes, wt.CPUPercent, wt.ClaudeState, m.importingReview && selected)
 		bodyWidth := m.width - 4 - lipgloss.Width(trailingBlock)
@@ -1319,6 +1340,9 @@ func (m Model) icon(ws scanner.Workspace) string {
 		}
 		return iconDir + " "
 	}
+	if ws.IsMonorepo {
+		return m.monorepoIcon()
+	}
 	if ws.IsBare {
 		if !m.cfg.NerdFontIcons {
 			return "bare "
@@ -1329,6 +1353,13 @@ func (m Model) icon(ws scanner.Workspace) string {
 		return "git "
 	}
 	return iconGit + " "
+}
+
+func (m Model) monorepoIcon() string {
+	if !m.cfg.NerdFontIcons {
+		return "mono "
+	}
+	return iconMonorepo + " "
 }
 
 // worktreeIcon returns the icon prefix for a linked worktree row (a checked
@@ -1860,6 +1891,7 @@ func (m *Model) removeWorkspace(path string) {
 
 func (m *Model) startCloneRepo() {
 	m.cloningRepo = true
+	m.cloneMonorepo = false
 	m.input.SetValue("")
 	m.input.Placeholder = "clone repo (owner/repo or git URL)..."
 	m.input.Focus()
@@ -1867,12 +1899,23 @@ func (m *Model) startCloneRepo() {
 
 func (m *Model) cancelCloneRepo() {
 	m.cloningRepo = false
+	m.cloneMonorepo = false
 	m.input.SetValue("")
 	m.input.Placeholder = "search workspaces..."
 	m.restoreFocusForMode()
 }
 
-func (m Model) cloneRepo(src string) tea.Cmd {
+func (m Model) renderCloneForm() string {
+	box := styleDim.Render("[ ]")
+	label := styleDim.Render("Monorepo optimizations")
+	if m.cloneMonorepo {
+		box = styleSessionActive.Render("[x]")
+		label = styleNormal.PaddingLeft(0).Render("Monorepo optimizations")
+	}
+	return " " + box + " " + label + styleDim.Render("  (blobless, fsmonitor, manyFiles, commitGraph, parallel checkout, maintenance)")
+}
+
+func (m Model) cloneRepo(src string, opts scanner.CloneOptions) tea.Cmd {
 	scanPaths := m.cfg.ScanPaths
 	defaultHost := m.cfg.DefaultGitHost
 	protocol := m.cfg.CloneProtocol
@@ -1892,7 +1935,7 @@ func (m Model) cloneRepo(src string) tea.Cmd {
 				break
 			}
 		}
-		repoPath, branch, err := scanner.CloneBare(scanRoot, name, url)
+		repoPath, branch, err := scanner.CloneBare(scanRoot, name, url, opts)
 		if err != nil {
 			return repoClonedMsg{err: err}
 		}
