@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -654,25 +655,42 @@ func remoteSlug(gitDir string) (string, error) {
 	return parts[len(parts)-2] + "/" + parts[len(parts)-1], nil
 }
 
-// ListOpenPRs fetches open pull requests for repoPath's origin remote via the
-// gh CLI. Like CloneBare/Fetch, this is an explicit user-triggered network
-// call (see AGENTS.md's "no network calls" exceptions).
-func ListOpenPRs(repoPath string) ([]PRInfo, error) {
+var (
+	prNumberPattern = regexp.MustCompile(`^#?(\d+)$`)
+	prURLPattern    = regexp.MustCompile(`^https?://[^/\s]+/[^/\s]+/[^/\s]+/pull/(\d+)(?:[/?#].*)?$`)
+)
+
+// ParsePRNumber extracts a positive PR number from inputs like "123", "#123",
+// or a GitHub PR URL. Returns (0, false) for general search queries.
+func ParsePRNumber(input string) (int, bool) {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return 0, false
+	}
+	var raw string
+	if m := prNumberPattern.FindStringSubmatch(s); m != nil {
+		raw = m[1]
+	} else if m := prURLPattern.FindStringSubmatch(s); m != nil {
+		raw = m[1]
+	} else {
+		return 0, false
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func prRepoSlug(repoPath string) (string, error) {
 	gitDir := repoPath
 	if dir, ok := bareGitDir(repoPath); ok {
 		gitDir = dir
 	}
+	return remoteSlug(gitDir)
+}
 
-	slug, err := remoteSlug(gitDir)
-	if err != nil {
-		return nil, err
-	}
-
-	out, err := exec.Command("gh", "pr", "list", "--repo", slug, "--json", "number,title,author", "--limit", "50").Output()
-	if err != nil {
-		return nil, fmt.Errorf("gh pr list: %w", err)
-	}
-
+func parsePRList(out []byte) ([]PRInfo, error) {
 	var raw []struct {
 		Number int    `json:"number"`
 		Title  string `json:"title"`
@@ -689,6 +707,37 @@ func ListOpenPRs(repoPath string) ([]PRInfo, error) {
 		prs[i] = PRInfo{Number: r.Number, Title: r.Title, Author: r.Author.Login}
 	}
 	return prs, nil
+}
+
+// ListOpenPRs fetches open pull requests for repoPath's origin remote via the
+// gh CLI. Like CloneBare/Fetch, this is an explicit user-triggered network
+// call (see AGENTS.md's "no network calls" exceptions).
+func ListOpenPRs(repoPath string) ([]PRInfo, error) {
+	slug, err := prRepoSlug(repoPath)
+	if err != nil {
+		return nil, err
+	}
+
+	out, err := exec.Command("gh", "pr", "list", "--repo", slug, "--json", "number,title,author", "--limit", "100").Output()
+	if err != nil {
+		return nil, fmt.Errorf("gh pr list: %w", err)
+	}
+	return parsePRList(out)
+}
+
+// SearchPRs searches open pull requests for repoPath's origin remote on GitHub
+// using `gh pr list --search`. Explicit user-triggered network call.
+func SearchPRs(repoPath, query string) ([]PRInfo, error) {
+	slug, err := prRepoSlug(repoPath)
+	if err != nil {
+		return nil, err
+	}
+
+	out, err := exec.Command("gh", "pr", "list", "--repo", slug, "--search", query, "--json", "number,title,author", "--limit", "50").Output()
+	if err != nil {
+		return nil, fmt.Errorf("gh pr list --search: %w", err)
+	}
+	return parsePRList(out)
 }
 
 // CheckoutPR makes PR number n available as a worktree and returns its path

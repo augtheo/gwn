@@ -91,6 +91,17 @@ type prListMsg struct {
 	prs      []scanner.PRInfo
 	err      error
 }
+type prSearchMsg struct {
+	repoPath string
+	query    string
+	token    int
+	prs      []scanner.PRInfo
+	err      error
+}
+type prRow struct {
+	pr     scanner.PRInfo
+	direct bool
+}
 type prCheckedOutMsg struct {
 	repoPath     string
 	worktreePath string
@@ -183,13 +194,16 @@ type Model struct {
 	spinnerFrame    int
 	importingReview bool
 
-	pickingPR  bool
-	prRepoPath string
-	prAll      []scanner.PRInfo
-	prFiltered []scanner.PRInfo
-	prCursor   int
-	prLoading  bool
-	pruningPRs int
+	pickingPR      bool
+	prRepoPath     string
+	prAll          []scanner.PRInfo
+	prFiltered     []prRow
+	prCursor       int
+	prLoading      bool
+	prSearching    bool
+	prSearchToken  int
+	prLastSearched string
+	pruningPRs     int
 
 	// agent picker (active view): choose a configured agent to spawn as a
 	// new tmux window in agentTargetSession's session at agentTargetDir.
@@ -556,8 +570,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.err = nil
-		m.prAll = msg.prs
-		m.refilterPR()
+		m.prAll = mergePRs(msg.prs, m.prAll)
+		if m.prLastSearched == "" || m.prLastSearched != strings.TrimSpace(m.input.Value()) {
+			m.refilterPR()
+		}
+		return m, nil
+
+	case prSearchMsg:
+		if !m.pickingPR || m.prRepoPath != msg.repoPath || msg.token != m.prSearchToken {
+			return m, nil
+		}
+		m.prSearching = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		m.err = nil
+		m.prLastSearched = msg.query
+		m.prAll = mergePRs(m.prAll, msg.prs)
+		if strings.TrimSpace(m.input.Value()) == msg.query {
+			m.prFiltered = prRowsWithDirect(msg.prs, msg.query)
+			m.prCursor = 0
+		} else {
+			m.refilterPR()
+		}
 		return m, nil
 
 	case prCheckedOutMsg:
@@ -1089,6 +1125,8 @@ func (m Model) activeSpinnerStatus() string {
 		return m.busyStatus
 	}
 	switch {
+	case m.pickingPR && m.prSearching:
+		return "searching PRs..."
 	case m.pickingPR && m.prLoading && len(m.prAll) == 0:
 		return "loading PRs..."
 	case m.creatingWorktree && m.branchLoading && len(m.branchAll) == 0:
@@ -1278,6 +1316,7 @@ func (m Model) footerHints() (string, lipgloss.Color, []keyHint, []keyHint) {
 	case m.pickingPR:
 		return "", "", []keyHint{
 			{key: "enter", desc: "checkout PR"},
+			{key: "^f", desc: "search GitHub"},
 			{key: "^s", desc: "sparse [" + m.sparseToggleLabel() + "]"},
 			{key: "esc", desc: "cancel"},
 		}, nil
@@ -2297,10 +2336,20 @@ func deleteTargetNote(t deleteTarget) string {
 
 // renderPRList renders the Ctrl+R PR picker in place of the workspace list.
 func (m Model) renderPRList() string {
-	if m.prLoading && len(m.prAll) == 0 {
+	if m.prLoading && len(m.prAll) == 0 && len(m.prFiltered) == 0 {
 		return ""
 	}
 	if len(m.prFiltered) == 0 {
+		if m.prSearching {
+			return ""
+		}
+		query := strings.TrimSpace(m.input.Value())
+		if query != "" {
+			if m.prLastSearched == query {
+				return styleHints.Render(fmt.Sprintf(" no open PRs matching %q", query))
+			}
+			return styleHints.Render(fmt.Sprintf(" no local matches - enter or ^f to search GitHub for %q", query))
+		}
 		return styleHints.Render(" no open PRs")
 	}
 
@@ -2323,13 +2372,18 @@ func (m Model) renderPRList() string {
 
 	var b strings.Builder
 	for i := start; i < end; i++ {
-		pr := m.prFiltered[i]
-		body := fmt.Sprintf(" #%-6d %s", pr.Number, pr.Title)
-		author := styleBranch.Render(" @" + pr.Author)
-		if i == m.prCursor {
-			b.WriteString(styleSelected.Render(body) + author + "\n")
+		row := m.prFiltered[i]
+		var body, suffix string
+		if row.direct {
+			body = fmt.Sprintf(" #%-6d Checkout PR #%d directly", row.pr.Number, row.pr.Number)
 		} else {
-			b.WriteString(styleNormal.Render(body) + author + "\n")
+			body = fmt.Sprintf(" #%-6d %s", row.pr.Number, row.pr.Title)
+			suffix = styleBranch.Render(" @" + row.pr.Author)
+		}
+		if i == m.prCursor {
+			b.WriteString(styleSelected.Render(body) + suffix + "\n")
+		} else {
+			b.WriteString(styleNormal.Render(body) + suffix + "\n")
 		}
 	}
 	return strings.TrimSuffix(b.String(), "\n")
@@ -3108,7 +3162,7 @@ func (m *Model) startBusy(label string, cmd tea.Cmd) tea.Cmd {
 }
 
 func (m Model) anyLoaderActive() bool {
-	return len(m.fetchingPaths) > 0 || m.prLoading || m.branchLoading ||
+	return len(m.fetchingPaths) > 0 || m.prLoading || m.prSearching || m.branchLoading ||
 		m.sparseDirsLoading || m.importingReview || m.busyStatus != ""
 }
 
@@ -4181,9 +4235,12 @@ func (m *Model) startPickPR() tea.Cmd {
 	m.prFiltered = nil
 	m.prCursor = 0
 	m.prLoading = true
+	m.prSearching = false
+	m.prSearchToken++
+	m.prLastSearched = ""
 	m.spinnerFrame = 0
 	m.input.SetValue("")
-	m.input.Placeholder = "filter PRs for " + item.ws.Name + "..."
+	m.input.Placeholder = "filter PRs or #number for " + item.ws.Name + "..."
 	m.restoreFocusForMode()
 
 	return m.loadPRs(item.ws.Path)
@@ -4196,6 +4253,9 @@ func (m *Model) cancelPickPR() {
 	m.prAll = nil
 	m.prFiltered = nil
 	m.prLoading = false
+	m.prSearching = false
+	m.prSearchToken++
+	m.prLastSearched = ""
 	m.input.SetValue("")
 	m.input.Placeholder = m.searchPlaceholder()
 	m.restoreFocusForMode()
@@ -4214,9 +4274,12 @@ func (m Model) updatePickPRNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.input.Focus()
 	case "/":
 		m.input.SetValue("")
+		m.prLastSearched = ""
 		m.refilterPR()
 		m.mode = modeInsert
 		return m, m.input.Focus()
+	case "ctrl+f":
+		return m, m.triggerPRSearch()
 	case "ctrl+s":
 		m.sparseCheckout = !m.sparseCheckout
 		return m, nil
@@ -4247,6 +4310,8 @@ func (m Model) updatePickPRInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+c":
 		m.cancelPickPR()
 		return m, nil
+	case "ctrl+f":
+		return m, m.triggerPRSearch()
 	case "ctrl+s":
 		m.sparseCheckout = !m.sparseCheckout
 		return m, nil
@@ -4259,25 +4324,53 @@ func (m Model) updatePickPRInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.movePRCursor(1)
 		return m, nil
 	default:
+		prev := m.input.Value()
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
-		m.refilterPR()
+		if m.input.Value() != prev {
+			m.prLastSearched = ""
+			m.refilterPR()
+		}
 		return m, cmd
 	}
 }
 
-// confirmPickPR checks out the highlighted PR, closing the picker first.
+// confirmPickPR checks out the highlighted PR (closing the picker first), or
+// triggers a remote GitHub search when the query has no local matches.
 func (m Model) confirmPickPR() (tea.Model, tea.Cmd) {
+	if len(m.prFiltered) == 0 {
+		if strings.TrimSpace(m.input.Value()) != "" && !m.prSearching {
+			return m, m.triggerPRSearch()
+		}
+		return m, nil
+	}
 	if m.prCursor >= len(m.prFiltered) {
 		return m, nil
 	}
-	pr := m.prFiltered[m.prCursor]
+	pr := m.prFiltered[m.prCursor].pr
 	repoPath := m.prRepoPath
 	if m.sparseCheckout {
 		return m, m.beginSparseDirPickerPR(repoPath, pr.Number)
 	}
 	m.cancelPickPR()
 	return m, m.startBusy(fmt.Sprintf("checking out PR #%d...", pr.Number), m.checkoutPR(repoPath, pr.Number, nil))
+}
+
+func (m *Model) triggerPRSearch() tea.Cmd {
+	query := strings.TrimSpace(m.input.Value())
+	if query == "" {
+		return nil
+	}
+	m.prSearchToken++
+	token := m.prSearchToken
+	repoPath := m.prRepoPath
+	m.prSearching = true
+	m.spinnerFrame = 0
+	search := func() tea.Msg {
+		prs, err := scanner.SearchPRs(repoPath, query)
+		return prSearchMsg{repoPath: repoPath, query: query, token: token, prs: prs, err: err}
+	}
+	return tea.Batch(search, spinnerTick())
 }
 
 func (m Model) loadPRs(repoPath string) tea.Cmd {
@@ -4302,30 +4395,103 @@ func (m *Model) movePRCursor(delta int) {
 }
 
 // refilterPR rebuilds prFiltered from prAll using the shared search input as
-// a fuzzy filter over "#<number> <title> <author>".
+// a fuzzy filter over "#<number> <title> <author>". If the input parses as a
+// PR number or PR URL, that PR is pinned first (or offered as a direct
+// checkout row if it isn't in prAll).
 func (m *Model) refilterPR() {
-	query := m.input.Value()
+	query := strings.TrimSpace(m.input.Value())
 	if query == "" {
-		m.prFiltered = m.prAll
+		rows := make([]prRow, len(m.prAll))
+		for i, pr := range m.prAll {
+			rows[i] = prRow{pr: pr}
+		}
+		m.prFiltered = rows
 		if m.prCursor >= len(m.prFiltered) {
 			m.prCursor = 0
 		}
 		return
 	}
 
+	directNum, isDirect := scanner.ParsePRNumber(query)
+	fuzzyQuery := query
+	if isDirect {
+		fuzzyQuery = strconv.Itoa(directNum)
+	}
+
 	labels := make([]string, len(m.prAll))
 	for i, pr := range m.prAll {
 		labels[i] = fmt.Sprintf("#%d %s %s", pr.Number, pr.Title, pr.Author)
 	}
-	matches := fuzzy.Find(query, labels)
-	filtered := make([]scanner.PRInfo, 0, len(matches))
+	matches := fuzzy.Find(fuzzyQuery, labels)
+	matched := make([]scanner.PRInfo, 0, len(matches))
 	for _, match := range matches {
-		filtered = append(filtered, m.prAll[match.Index])
+		matched = append(matched, m.prAll[match.Index])
 	}
-	m.prFiltered = filtered
+
+	if isDirect {
+		m.prFiltered = prRowsWithDirect(matched, query)
+	} else {
+		rows := make([]prRow, len(matched))
+		for i, pr := range matched {
+			rows[i] = prRow{pr: pr}
+		}
+		m.prFiltered = rows
+	}
 	if m.prCursor >= len(m.prFiltered) {
 		m.prCursor = 0
 	}
+}
+
+func prRowsWithDirect(prs []scanner.PRInfo, query string) []prRow {
+	directNum, isDirect := scanner.ParsePRNumber(query)
+	if !isDirect {
+		rows := make([]prRow, len(prs))
+		for i, pr := range prs {
+			rows[i] = prRow{pr: pr}
+		}
+		return rows
+	}
+
+	rows := make([]prRow, 0, len(prs)+1)
+	found := false
+	for _, pr := range prs {
+		if pr.Number == directNum {
+			rows = append(rows, prRow{pr: pr})
+			found = true
+			break
+		}
+	}
+	if !found {
+		rows = append(rows, prRow{pr: scanner.PRInfo{Number: directNum}, direct: true})
+	}
+	for _, pr := range prs {
+		if pr.Number == directNum {
+			continue
+		}
+		rows = append(rows, prRow{pr: pr})
+	}
+	return rows
+}
+
+func mergePRs(primary, extra []scanner.PRInfo) []scanner.PRInfo {
+	if len(extra) == 0 {
+		return primary
+	}
+	seen := make(map[int]bool, len(primary))
+	out := make([]scanner.PRInfo, 0, len(primary)+len(extra))
+	for _, pr := range primary {
+		if !seen[pr.Number] {
+			seen[pr.Number] = true
+			out = append(out, pr)
+		}
+	}
+	for _, pr := range extra {
+		if !seen[pr.Number] {
+			seen[pr.Number] = true
+			out = append(out, pr)
+		}
+	}
+	return out
 }
 
 // checkoutPR fetches PR n for repoPath and creates a worktree for it, then

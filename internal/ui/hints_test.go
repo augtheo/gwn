@@ -114,6 +114,7 @@ func TestStatusBoxStacksAboveHints(t *testing.T) {
 	}{
 		{"busy", func(m *Model) { m.busyStatus = "cloning owner/repo..." }, "cloning owner/repo..."},
 		{"pr-loading", func(m *Model) { m.pickingPR = true; m.prLoading = true }, "loading PRs..."},
+		{"pr-searching", func(m *Model) { m.pickingPR = true; m.prSearching = true }, "searching PRs..."},
 		{"branch-loading", func(m *Model) { m.creatingWorktree = true; m.branchLoading = true }, "loading branches..."},
 		{"sparse-loading", func(m *Model) { m.pickingSparseDirs = true; m.sparseDirsLoading = true }, "loading directories..."},
 		{"importing-review", func(m *Model) { m.importingReview = true }, "importing review..."},
