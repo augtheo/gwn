@@ -215,11 +215,12 @@ type Model struct {
 }
 
 type listItem struct {
-	ws        scanner.Workspace
-	wtIdx     int   // -1 = the repo itself, >=0 = worktree index
-	agentIdx  int   // -1 = not an agent row, >=0 = index into the row's Agents
-	parentIdx int   // index in filtered of the parent repo (for worktrees)
-	matchIdx  []int // byte indices in the fuzzy-matched label
+	ws         scanner.Workspace
+	wtIdx      int   // -1 = the repo itself, >=0 = worktree index
+	agentIdx   int   // -1 = not an agent row, >=0 = index into the row's Agents
+	sessionIdx int   // -1 = not a session row, >=0 = index into the agent's Sessions
+	parentIdx  int   // index in filtered of the parent row
+	matchIdx   []int // byte indices in the fuzzy-matched label
 }
 
 type deleteKind int
@@ -1793,7 +1794,17 @@ func (m Model) anyVisibleAgentHasState() bool {
 			continue
 		}
 		agents := m.agentsFor(item)
-		if item.agentIdx < len(agents) && agents[item.agentIdx].State != "" {
+		if item.agentIdx >= len(agents) {
+			continue
+		}
+		if item.sessionIdx >= 0 {
+			sessions := agents[item.agentIdx].Sessions
+			if item.sessionIdx < len(sessions) && sessions[item.sessionIdx].State != "" {
+				return true
+			}
+			continue
+		}
+		if agents[item.agentIdx].State != "" {
 			return true
 		}
 	}
@@ -1846,6 +1857,52 @@ func (m Model) renderItem(i int) string {
 		}
 		rightMargin := 1
 		bodyWidth := rowW - nameCol - stateCol - rightMargin
+
+		if item.sessionIdx >= 0 {
+			if item.sessionIdx >= len(agent.Sessions) {
+				return ""
+			}
+			sess := agent.Sessions[item.sessionIdx]
+			parentBar := "│  "
+			if item.agentIdx == len(agents)-1 {
+				parentBar = "   "
+			}
+			guide := "├─ "
+			if item.sessionIdx == len(agent.Sessions)-1 {
+				guide = "└─ "
+			}
+			indent := "   "
+			renderedIcon := m.renderAgentIcon(sess.State, rowBg)
+			prefixW := 1 + len(indent) + lipgloss.Width(parentBar) + lipgloss.Width(guide) + lipgloss.Width(renderedIcon)
+			maxTitle := bodyWidth - prefixW
+			if maxTitle < 1 {
+				maxTitle = 1
+			}
+			rawTitle := sess.Title
+			if rawTitle == "" {
+				rawTitle = sess.ID
+			}
+			title := truncateString(rawTitle, maxTitle)
+			usedW := prefixW + lipgloss.Width(title)
+
+			left := accent +
+				baseStyle.Render(indent) +
+				treeStyle.Render(parentBar+guide) +
+				renderedIcon +
+				baseStyle.Render(title) +
+				bgSpaces(bodyWidth-usedW, rowBg)
+
+			activeLabel := ""
+			if sess.Active {
+				activeLabel = "active"
+			}
+			label := withBg(styleDim, rowBg).Render(padLeft(activeLabel, nameCol))
+			state := ""
+			if stateCol > 0 {
+				state = padLeftBg(m.renderAgentState(sess.State, rowBg), stateCol, rowBg)
+			}
+			return left + label + state + bgSpaces(rightMargin, rowBg)
+		}
 
 		guide := "├─ "
 		if item.agentIdx == len(agents)-1 {
@@ -3658,12 +3715,15 @@ func scanAgents() map[string][]scanner.AgentWindow {
 			if w.Name == "diff" || w.Name == "shell" {
 				continue
 			}
+			st := scanner.ReadAgentStatus(tmux.AgentKey(session, w.Name))
 			agents = append(agents, scanner.AgentWindow{
-				Session: session,
-				Index:   w.Index,
-				Name:    w.Name,
-				Title:   w.Title,
-				State:   scanner.ReadAgentState(tmux.AgentKey(session, w.Name)),
+				Session:  session,
+				Index:    w.Index,
+				Name:     w.Name,
+				Title:    w.Title,
+				State:    st.State,
+				Socket:   st.Socket,
+				Sessions: st.Sessions,
 			})
 		}
 		out[session] = agents
@@ -3839,17 +3899,26 @@ func (m *Model) applyAgents(agents map[string][]scanner.AgentWindow) {
 // anyAgentRunning reports whether any live session has an agent window in
 // the "running" state, so the spinner loop keeps animating those rows.
 func (m Model) anyAgentRunning() bool {
-	for i := range m.all {
-		for _, a := range m.all[i].Agents {
+	hasRunning := func(agents []scanner.AgentWindow) bool {
+		for _, a := range agents {
 			if a.State == scanner.ClaudeStateRunning {
 				return true
 			}
-		}
-		for j := range m.all[i].Worktrees {
-			for _, a := range m.all[i].Worktrees[j].Agents {
-				if a.State == scanner.ClaudeStateRunning {
+			for _, s := range a.Sessions {
+				if s.State == scanner.ClaudeStateRunning {
 					return true
 				}
+			}
+		}
+		return false
+	}
+	for i := range m.all {
+		if hasRunning(m.all[i].Agents) {
+			return true
+		}
+		for j := range m.all[i].Worktrees {
+			if hasRunning(m.all[i].Worktrees[j].Agents) {
+				return true
 			}
 		}
 	}
@@ -3889,10 +3958,10 @@ func (m *Model) buildTreeFiltered() []listItem {
 		var final []listItem
 		for _, ws := range m.all {
 			parentIdx := len(final)
-			final = append(final, listItem{ws: ws, wtIdx: -1, agentIdx: -1})
+			final = append(final, listItem{ws: ws, wtIdx: -1, agentIdx: -1, sessionIdx: -1})
 			if ws.Type == scanner.TypeGitRepo && m.expanded[ws.Path] {
 				for j := range ws.Worktrees {
-					final = append(final, listItem{ws: ws, wtIdx: j, agentIdx: -1, parentIdx: parentIdx})
+					final = append(final, listItem{ws: ws, wtIdx: j, agentIdx: -1, sessionIdx: -1, parentIdx: parentIdx})
 				}
 			}
 		}
@@ -3902,7 +3971,7 @@ func (m *Model) buildTreeFiltered() []listItem {
 	var items []listItem
 	var labels []string
 	for _, ws := range m.all {
-		items = append(items, listItem{ws: ws, wtIdx: -1, agentIdx: -1, parentIdx: -1})
+		items = append(items, listItem{ws: ws, wtIdx: -1, agentIdx: -1, sessionIdx: -1, parentIdx: -1})
 		labels = append(labels, ws.Name)
 		for j, wt := range ws.Worktrees {
 			// A plain (non-bare) repo's main worktree shares ws.Path and is
@@ -3910,7 +3979,7 @@ func (m *Model) buildTreeFiltered() []listItem {
 			if wt.Path == ws.Path {
 				continue
 			}
-			items = append(items, listItem{ws: ws, wtIdx: j, agentIdx: -1, parentIdx: -1})
+			items = append(items, listItem{ws: ws, wtIdx: j, agentIdx: -1, sessionIdx: -1, parentIdx: -1})
 			labels = append(labels, ws.Name+"/"+wt.Branch)
 		}
 	}
@@ -3940,7 +4009,7 @@ func (m *Model) buildActiveFiltered() []listItem {
 	for _, ws := range m.all {
 		if ws.HasSession {
 			parents = append(parents, parent{
-				item:  listItem{ws: ws, wtIdx: -1, agentIdx: -1, parentIdx: -1},
+				item:  listItem{ws: ws, wtIdx: -1, agentIdx: -1, sessionIdx: -1, parentIdx: -1},
 				label: ws.Name,
 			})
 		}
@@ -3951,7 +4020,7 @@ func (m *Model) buildActiveFiltered() []listItem {
 				continue
 			}
 			parents = append(parents, parent{
-				item:  listItem{ws: ws, wtIdx: j, agentIdx: -1, parentIdx: -1},
+				item:  listItem{ws: ws, wtIdx: j, agentIdx: -1, sessionIdx: -1, parentIdx: -1},
 				label: ws.Name + "/" + wt.Branch,
 			})
 		}
@@ -3979,13 +4048,24 @@ func (m *Model) buildActiveFiltered() []listItem {
 	for _, p := range parents {
 		parentIdx := len(final)
 		final = append(final, p.item)
-		for k := range m.agentsFor(p.item) {
+		for k, ag := range m.agentsFor(p.item) {
+			agentRowIdx := len(final)
 			final = append(final, listItem{
-				ws:        p.item.ws,
-				wtIdx:     p.item.wtIdx,
-				agentIdx:  k,
-				parentIdx: parentIdx,
+				ws:         p.item.ws,
+				wtIdx:      p.item.wtIdx,
+				agentIdx:   k,
+				sessionIdx: -1,
+				parentIdx:  parentIdx,
 			})
+			for s := range ag.Sessions {
+				final = append(final, listItem{
+					ws:         p.item.ws,
+					wtIdx:      p.item.wtIdx,
+					agentIdx:   k,
+					sessionIdx: s,
+					parentIdx:  agentRowIdx,
+				})
+			}
 		}
 	}
 	return final
@@ -4026,14 +4106,20 @@ func (m Model) openSelected() tea.Cmd {
 	}
 	item := m.filtered[m.cursor]
 
-	// An agent row jumps straight to that agent's tmux window rather than
-	// (re)opening a session.
+	// An agent (or session sub-row) jumps straight to that agent's tmux window,
+	// and when a specific session tab is selected, asks the TUI plugin to focus
+	// that tab first.
 	if item.agentIdx >= 0 {
 		agents := m.agentsFor(item)
 		if item.agentIdx >= len(agents) {
 			return nil
 		}
-		return m.jumpToAgent(agents[item.agentIdx])
+		agent := agents[item.agentIdx]
+		sessionID := ""
+		if item.sessionIdx >= 0 && item.sessionIdx < len(agent.Sessions) {
+			sessionID = agent.Sessions[item.sessionIdx].ID
+		}
+		return m.jumpToAgent(agent, sessionID)
 	}
 
 	if item.wtIdx < 0 && item.ws.IsBare {
@@ -4086,8 +4172,13 @@ func (m Model) openPath(dir, sessionName, branch string) tea.Cmd {
 
 // jumpToAgent brings the agent's tmux window to the foreground and exits gwn,
 // dropping the user into that specific agent (opencode/claude/...) window.
-func (m Model) jumpToAgent(agent scanner.AgentWindow) tea.Cmd {
+// When sessionID is non-empty and the agent reports an IPC socket, it asks the
+// agent TUI to focus that specific session tab first.
+func (m Model) jumpToAgent(agent scanner.AgentWindow, sessionID string) tea.Cmd {
 	return func() tea.Msg {
+		if sessionID != "" && agent.Socket != "" {
+			_ = scanner.FocusAgentSession(agent.Socket, sessionID)
+		}
 		attachCmd, err := tmux.JumpToWindow(agent.Session, agent.Name)
 		if err != nil {
 			return errMsg(err)

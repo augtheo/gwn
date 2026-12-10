@@ -1,9 +1,11 @@
 package scanner
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,19 +82,31 @@ type WorktreeInfo struct {
 	Agents []AgentWindow
 }
 
+// AgentSession is one open session/tab inside an agent window (e.g. an
+// opencode TUI tab), reported by the agent's status integration.
+type AgentSession struct {
+	ID     string      `json:"id"`
+	Title  string      `json:"title"`
+	State  ClaudeState `json:"state"`
+	Active bool        `json:"active"`
+}
+
 // AgentWindow is one agent tmux window live in a workspace's session — a
 // window gwn spawned via the agent picker. Index is its tmux window index
 // (the jump target); Name is its window name (the display label and jump
 // key); Title is the pane title the agent program set for itself (e.g.
 // opencode's "OC | <task>" summary), used as the display label. State is the
 // agent's turn state (idle/done/blocked), left empty until a per-window
-// status producer exists.
+// status producer exists. Sessions lists open tabs reported by the agent
+// integration, and Socket is the local Unix socket path used to focus one.
 type AgentWindow struct {
-	Session string
-	Index   int
-	Name    string
-	Title   string
-	State   ClaudeState
+	Session  string
+	Index    int
+	Name     string
+	Title    string
+	State    ClaudeState
+	Socket   string
+	Sessions []AgentSession
 }
 
 type BranchInfo struct {
@@ -136,28 +150,95 @@ func gwnDataDir() string {
 	return filepath.Join(dataHome, "gwn")
 }
 
-// ReadAgentState reads the status an integration last wrote for the agent
-// window identified by key (tmux.AgentKey(session, window)). Absent,
-// unreadable, or unrecognized files all mean "no known state" — the
-// integration may not be installed, or the agent may never have run.
-func ReadAgentState(key string) ClaudeState {
-	file := filepath.Join(agentStatusDir(), key+".json")
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return ClaudeStateNone
-	}
-	var v struct {
-		State string `json:"state"`
-	}
-	if err := json.Unmarshal(data, &v); err != nil {
-		return ClaudeStateNone
-	}
-	switch ClaudeState(v.State) {
+// AgentStatus is the parsed payload written by an agent integration under
+// $XDG_DATA_HOME/gwn/agent-status/<GWN_AGENT_KEY>.json.
+type AgentStatus struct {
+	State    ClaudeState
+	Socket   string
+	Sessions []AgentSession
+}
+
+func normalizeAgentState(s string) ClaudeState {
+	switch ClaudeState(s) {
 	case ClaudeStateRunning, ClaudeStateWaiting, ClaudeStateAttention:
-		return ClaudeState(v.State)
+		return ClaudeState(s)
 	default:
 		return ClaudeStateNone
 	}
+}
+
+// ReadAgentStatus reads the status, IPC socket path, and open sessions an
+// integration last wrote for the agent window identified by key
+// (tmux.AgentKey(session, window)). Absent, unreadable, or malformed files
+// degrade to an empty AgentStatus.
+func ReadAgentStatus(key string) AgentStatus {
+	file := filepath.Join(agentStatusDir(), key+".json")
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return AgentStatus{}
+	}
+	var v struct {
+		State    string `json:"state"`
+		Socket   string `json:"socket"`
+		Sessions []struct {
+			ID     string `json:"id"`
+			Title  string `json:"title"`
+			State  string `json:"state"`
+			Active bool   `json:"active"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return AgentStatus{}
+	}
+	out := AgentStatus{
+		State:  normalizeAgentState(v.State),
+		Socket: v.Socket,
+	}
+	for _, s := range v.Sessions {
+		if s.ID == "" {
+			continue
+		}
+		out.Sessions = append(out.Sessions, AgentSession{
+			ID:     s.ID,
+			Title:  s.Title,
+			State:  normalizeAgentState(s.State),
+			Active: s.Active,
+		})
+	}
+	return out
+}
+
+// ReadAgentState reads the status an integration last wrote for the agent
+// window identified by key (tmux.AgentKey(session, window)).
+func ReadAgentState(key string) ClaudeState {
+	return ReadAgentStatus(key).State
+}
+
+// FocusAgentSession asks a running agent TUI plugin (listening on socketPath)
+// to switch its active tab/route to sessionID. Best-effort with a short timeout
+// so a stale or dead socket never blocks jumping to the tmux window.
+func FocusAgentSession(socketPath, sessionID string) error {
+	if socketPath == "" || sessionID == "" {
+		return nil
+	}
+	conn, err := net.DialTimeout("unix", socketPath, 200*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))
+
+	payload, err := json.Marshal(struct {
+		Focus string `json:"focus"`
+	}{Focus: sessionID})
+	if err != nil {
+		return err
+	}
+	if _, err := conn.Write(append(payload, '\n')); err != nil {
+		return err
+	}
+	_, _ = bufio.NewReader(conn).ReadString('\n')
+	return nil
 }
 
 // readClaudeState reads the status file a Claude Code hook last wrote for

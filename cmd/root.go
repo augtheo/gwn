@@ -136,12 +136,15 @@ func agentWindows(session string) []scanner.AgentWindow {
 		if fixedWindows[w.Name] {
 			continue
 		}
+		st := scanner.ReadAgentStatus(tmux.AgentKey(session, w.Name))
 		agents = append(agents, scanner.AgentWindow{
-			Session: session,
-			Index:   w.Index,
-			Name:    w.Name,
-			Title:   w.Title,
-			State:   scanner.ReadAgentState(tmux.AgentKey(session, w.Name)),
+			Session:  session,
+			Index:    w.Index,
+			Name:     w.Name,
+			Title:    w.Title,
+			State:    st.State,
+			Socket:   st.Socket,
+			Sessions: st.Sessions,
 		})
 	}
 	return agents
