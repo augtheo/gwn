@@ -1,6 +1,13 @@
 {
   description = "gwn — workspace navigator TUI";
 
+  nixConfig = {
+    extra-substituters = [ "https://augtheo.cachix.org" ];
+    extra-trusted-public-keys = [
+      "augtheo.cachix.org-1:EQwWHlN4raFQXOo9xoJIuXxin8myWBtKHHAU+KB4Ouw="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
