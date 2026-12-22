@@ -2020,7 +2020,7 @@ func (m Model) renderItem(i int) string {
 		}
 
 		trailingBlock := m.renderStatusBlock(wt.Dirty, wt.MergedLocal, wt.PushedRemote, wt.LastCommit,
-			wt.HasSession, wt.MemoryBytes, wt.CPUPercent, wt.ClaudeState, m.importingReview && selected, rowBg)
+			wt.HasSession, wt.MemoryBytes, wt.CPUPercent, aggregateAgentState(wt.Agents), m.importingReview && selected, rowBg)
 		rightMargin := 1
 		bodyWidth := rowW - lipgloss.Width(trailingBlock) - rightMargin
 
@@ -2096,7 +2096,7 @@ func (m Model) renderItem(i int) string {
 		dirty, mergedLocal, pushedRemote, lastCommit = self.Dirty, self.MergedLocal, self.PushedRemote, self.LastCommit
 	}
 	trailingBlock := m.renderStatusBlock(dirty, mergedLocal, pushedRemote, lastCommit,
-		ws.HasSession, ws.MemoryBytes, ws.CPUPercent, ws.ClaudeState, m.fetchingPaths[ws.Path], rowBg)
+		ws.HasSession, ws.MemoryBytes, ws.CPUPercent, aggregateAgentState(ws.Agents), m.fetchingPaths[ws.Path], rowBg)
 
 	rightMargin := 1
 	trailing := lipgloss.Width(branch) + lipgloss.Width(trailingBlock) + rightMargin
@@ -2140,7 +2140,7 @@ func selfWorktree(ws scanner.Workspace) (scanner.WorktreeInfo, bool) {
 
 // Column widths for the fixed-width status block shared by workspace and
 // worktree rows: the dirty/merged/pushed badges, commit age, resource
-// usage, session dot, and Claude hint each reserve the same number of
+// usage, session dot, and agent hint each reserve the same number of
 // cells on every row, present or not, so they land in the same column
 // down the list instead of shifting around based on which fields a given
 // row happens to have (contrast the ragged alignment you get without this,
@@ -2151,15 +2151,15 @@ const (
 	colPushed = 2
 	colAge    = 10
 	colUsage  = 10
-	colClaude = 2
+	colAgent  = 2
 )
 
-// renderStatusBlock renders the fixed-width badge/age/usage/claude block
+// renderStatusBlock renders the fixed-width badge/age/usage/agent block
 // shared by workspace rows and worktree rows (see column widths above).
 // spinning overrides the trailing slot with a busy spinner frame, e.g. while
 // a fetch or review import is running against this row.
 func (m Model) renderStatusBlock(dirty, mergedLocal, pushedRemote bool, lastCommit time.Time,
-	hasSession bool, memoryBytes uint64, cpuPercent float64, claudeState scanner.ClaudeState, spinning bool, rowBg lipgloss.Color) string {
+	hasSession bool, memoryBytes uint64, cpuPercent float64, agentState scanner.AgentState, spinning bool, rowBg lipgloss.Color) string {
 	dirtyCol := ""
 	if dirty {
 		dirtyCol = withBg(styleDirty, rowBg).Render(" " + iconDirty)
@@ -2176,16 +2176,16 @@ func (m Model) renderStatusBlock(dirty, mergedLocal, pushedRemote bool, lastComm
 	if !lastCommit.IsZero() {
 		ageCol = withBg(styleLastCommit, rowBg).Render(" " + humanizeSince(lastCommit))
 	}
-	claudeCol := m.renderClaudeHint(hasSession, claudeState, rowBg)
+	agentCol := m.renderAgentHint(hasSession, agentState, rowBg)
 	if spinning {
-		claudeCol = withBg(styleSpinner, rowBg).Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
+		agentCol = withBg(styleSpinner, rowBg).Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
 	}
 	return padLeftBg(dirtyCol, colDirty, rowBg) +
 		padLeftBg(mergedCol, colMerged, rowBg) +
 		padLeftBg(pushedCol, colPushed, rowBg) +
 		padLeftBg(ageCol, colAge, rowBg) +
 		m.renderUsageCol(hasSession, memoryBytes, cpuPercent, rowBg) +
-		padLeftBg(claudeCol, colClaude, rowBg)
+		padLeftBg(agentCol, colAgent, rowBg)
 }
 
 func (m Model) renderUsageCol(hasSession bool, memoryBytes uint64, cpuPercent float64, rowBg lipgloss.Color) string {
@@ -2242,12 +2242,12 @@ func humanizeBytes(bytes uint64) string {
 	return fmt.Sprintf("%dB", bytes)
 }
 
-func (m Model) renderAgentIcon(state scanner.ClaudeState, rowBg lipgloss.Color) string {
+func (m Model) renderAgentIcon(state scanner.AgentState, rowBg lipgloss.Color) string {
 	switch state {
-	case scanner.ClaudeStateRunning:
+	case scanner.AgentStateRunning:
 		return withBg(styleAgentWorking, rowBg).Render(spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " ")
-	case scanner.ClaudeStateAttention:
-		return withBg(styleAgentBlocked, rowBg).Render(iconClaudeAttention + " ")
+	case scanner.AgentStateAttention:
+		return withBg(styleAgentBlocked, rowBg).Render(iconAgentAttention + " ")
 	default:
 		return withBg(styleAgentIdle, rowBg).Render(m.agentIcon())
 	}
@@ -2257,13 +2257,13 @@ func (m Model) renderAgentIcon(state scanner.ClaudeState, rowBg lipgloss.Color) 
 // Herd's vocabulary: "working" (green, actively processing) with a spinner,
 // "idle" (grey, done — your turn), "blocked" (red, needs input). Returns ""
 // for an unknown state (no producer has written a status file yet).
-func (m Model) renderAgentState(state scanner.ClaudeState, rowBg lipgloss.Color) string {
+func (m Model) renderAgentState(state scanner.AgentState, rowBg lipgloss.Color) string {
 	switch state {
-	case scanner.ClaudeStateRunning:
+	case scanner.AgentStateRunning:
 		return withBg(styleAgentWorking, rowBg).Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)] + " working")
-	case scanner.ClaudeStateWaiting:
+	case scanner.AgentStateWaiting:
 		return withBg(styleAgentIdle, rowBg).Render(" idle")
-	case scanner.ClaudeStateAttention:
+	case scanner.AgentStateAttention:
 		return withBg(styleAgentBlocked, rowBg).Render(" blocked")
 	default:
 		return ""
@@ -2352,20 +2352,49 @@ func padLeft(s string, width int) string {
 	return strings.Repeat(" ", pad) + s
 }
 
-// renderClaudeHint renders a small indicator of a workspace's Claude Code
-// turn state (running / waiting on you / needs attention), or "" if there's
-// no session or no known state.
-func (m Model) renderClaudeHint(hasSession bool, state scanner.ClaudeState, rowBg lipgloss.Color) string {
+// aggregateAgentState picks the most urgent state across agents and their
+// sessions: attention > running > waiting.
+func aggregateAgentState(agents []scanner.AgentWindow) scanner.AgentState {
+	rank := func(s scanner.AgentState) int {
+		switch s {
+		case scanner.AgentStateAttention:
+			return 3
+		case scanner.AgentStateRunning:
+			return 2
+		case scanner.AgentStateWaiting:
+			return 1
+		}
+		return 0
+	}
+	best := scanner.AgentStateNone
+	consider := func(s scanner.AgentState) {
+		if rank(s) > rank(best) {
+			best = s
+		}
+	}
+	for _, a := range agents {
+		consider(a.State)
+		for _, s := range a.Sessions {
+			consider(s.State)
+		}
+	}
+	return best
+}
+
+// renderAgentHint renders a small indicator of the most urgent turn state
+// among a row's agents (running / waiting on you / needs attention), or ""
+// if there's no session or no known state.
+func (m Model) renderAgentHint(hasSession bool, state scanner.AgentState, rowBg lipgloss.Color) string {
 	if !hasSession {
 		return ""
 	}
 	switch state {
-	case scanner.ClaudeStateRunning:
+	case scanner.AgentStateRunning:
 		return withBg(styleSpinner, rowBg).Render(" " + spinnerFrames[m.spinnerFrame%len(spinnerFrames)])
-	case scanner.ClaudeStateWaiting:
-		return withBg(styleClaudeWaiting, rowBg).Render(" " + iconClaudeWaiting)
-	case scanner.ClaudeStateAttention:
-		return withBg(styleClaudeAttention, rowBg).Render(" " + iconClaudeAttention)
+	case scanner.AgentStateWaiting:
+		return withBg(styleAgentHintWaiting, rowBg).Render(" " + iconAgentWaiting)
+	case scanner.AgentStateAttention:
+		return withBg(styleAgentBlocked, rowBg).Render(" " + iconAgentAttention)
 	default:
 		return ""
 	}
@@ -3932,7 +3961,6 @@ func (m *Model) applyWorktreeStatus(msg worktreeStatusMsg) {
 			wt.PushedRemote = msg.status.PushedRemote
 			wt.RemoteMissing = msg.status.RemoteMissing
 			wt.LastCommit = msg.status.LastCommit
-			wt.ClaudeState = msg.status.ClaudeState
 			wt.SparseDirs = msg.status.SparseDirs
 			break
 		}
@@ -3985,11 +4013,11 @@ func (m *Model) applyAgents(agents map[string][]scanner.AgentWindow) {
 func (m Model) anyAgentRunning() bool {
 	hasRunning := func(agents []scanner.AgentWindow) bool {
 		for _, a := range agents {
-			if a.State == scanner.ClaudeStateRunning {
+			if a.State == scanner.AgentStateRunning {
 				return true
 			}
 			for _, s := range a.Sessions {
-				if s.State == scanner.ClaudeStateRunning {
+				if s.State == scanner.AgentStateRunning {
 					return true
 				}
 			}

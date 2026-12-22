@@ -26,7 +26,7 @@ A terminal workspace navigator for git worktrees, tmux sessions, and coding agen
 - **Git worktrees & bare repos** — create (`Ctrl+T`), delete (`Ctrl+X` / `dd`), prune merged (`Ctrl+P`), sparse checkout (`Ctrl+S`), fetch (`Ctrl+F`), and clone as bare (`Ctrl+G`)
 - **PR review workflow** — pick an open PR (`Ctrl+R`), check it out into a worktree, open its diff in tmux, and import review comments (`Ctrl+Y`)
 - **Tmux sessions** — each workspace opens with `diff` and `shell` windows, with live session indicators and a dedicated **Active** view (`Tab`)
-- **On-demand coding agents** — launch configured agents (`claude`, `opencode`, etc.) into their own tmux windows from the Active view (`Ctrl+A`), with live working/idle/blocked status glyphs
+- **On-demand coding agents** — launch configured agents (e.g. `opencode`) into their own tmux windows from the Active view (`Ctrl+A`), with live working/idle/blocked status glyphs
 - **Scriptable CLI** — `gwn open <path>` and `gwn review <path> <pr>` for tmux bindings and tools like `gh-dash`
 
 ## Requirements
@@ -137,10 +137,6 @@ default_git_host   = "github.com"
 clone_protocol     = "https"
 review_command     = "hunk diff --watch origin/main...HEAD"
 diff_command       = "hunk diff --watch"
-
-[[agents]]
-name    = "claude"
-command = "claude"
 
 [[agents]]
 name    = "opencode"

@@ -43,9 +43,6 @@ type Workspace struct {
 	HasSession  bool
 	MemoryBytes uint64
 	CPUPercent  float64
-	// ClaudeState is the last known turn state of a Claude Code session
-	// running at Path, reported via hooks. Only meaningful when HasSession.
-	ClaudeState ClaudeState
 	// Agents are the agent tmux windows currently live in this workspace's
 	// session (empty unless HasSession). Populated at reconcile time from
 	// tmux, not persisted.
@@ -72,9 +69,6 @@ type WorktreeInfo struct {
 	RemoteMissing bool
 	// LastCommit is the commit time of HEAD, used as a "last worked on" signal.
 	LastCommit time.Time
-	// ClaudeState is the last known turn state of a Claude Code session
-	// running at Path, reported via hooks. Only meaningful when HasSession.
-	ClaudeState ClaudeState
 	// SparseDirs lists the cone directories checked out when sparse-checkout
 	// is enabled on this worktree; empty means a full checkout.
 	SparseDirs []string
@@ -87,10 +81,10 @@ type WorktreeInfo struct {
 // AgentSession is one open session/tab inside an agent window (e.g. an
 // opencode TUI tab), reported by the agent's status integration.
 type AgentSession struct {
-	ID     string      `json:"id"`
-	Title  string      `json:"title"`
-	State  ClaudeState `json:"state"`
-	Active bool        `json:"active"`
+	ID     string     `json:"id"`
+	Title  string     `json:"title"`
+	State  AgentState `json:"state"`
+	Active bool       `json:"active"`
 }
 
 // AgentWindow is one agent tmux window live in a workspace's session — a
@@ -106,7 +100,7 @@ type AgentWindow struct {
 	Index    int
 	Name     string
 	Title    string
-	State    ClaudeState
+	State    AgentState
 	Socket   string
 	Sessions []AgentSession
 }
@@ -117,23 +111,16 @@ type BranchInfo struct {
 	CheckedOut bool
 }
 
-// ClaudeState is a Claude Code session's last reported turn state, written by
-// hooks (see the "agent" tmux window convention in internal/tmux/session.go)
-// to a per-path status file that gwn reads at scan time.
-type ClaudeState string
+// AgentState is an agent window's last reported turn state, written by an
+// agent integration to a per-window status file (see ReadAgentStatus).
+type AgentState string
 
 const (
-	ClaudeStateNone      ClaudeState = ""
-	ClaudeStateRunning   ClaudeState = "running"
-	ClaudeStateWaiting   ClaudeState = "waiting"
-	ClaudeStateAttention ClaudeState = "attention"
+	AgentStateNone      AgentState = ""
+	AgentStateRunning   AgentState = "running"
+	AgentStateWaiting   AgentState = "waiting"
+	AgentStateAttention AgentState = "attention"
 )
-
-// claudeStatusDir mirrors the XDG data dir resolution in internal/state, and
-// must match the directory the "gwn-claude-status" hook script writes to.
-func claudeStatusDir() string {
-	return filepath.Join(gwnDataDir(), "claude-status")
-}
 
 // agentStatusDir is where integrations (e.g. the opencode plugin) write
 // per-agent-window status files. Each file is named <GWN_AGENT_KEY>.json,
@@ -155,17 +142,17 @@ func gwnDataDir() string {
 // AgentStatus is the parsed payload written by an agent integration under
 // $XDG_DATA_HOME/gwn/agent-status/<GWN_AGENT_KEY>.json.
 type AgentStatus struct {
-	State    ClaudeState
+	State    AgentState
 	Socket   string
 	Sessions []AgentSession
 }
 
-func normalizeAgentState(s string) ClaudeState {
-	switch ClaudeState(s) {
-	case ClaudeStateRunning, ClaudeStateWaiting, ClaudeStateAttention:
-		return ClaudeState(s)
+func normalizeAgentState(s string) AgentState {
+	switch AgentState(s) {
+	case AgentStateRunning, AgentStateWaiting, AgentStateAttention:
+		return AgentState(s)
 	default:
-		return ClaudeStateNone
+		return AgentStateNone
 	}
 }
 
@@ -212,7 +199,7 @@ func ReadAgentStatus(key string) AgentStatus {
 
 // ReadAgentState reads the status an integration last wrote for the agent
 // window identified by key (tmux.AgentKey(session, window)).
-func ReadAgentState(key string) ClaudeState {
+func ReadAgentState(key string) AgentState {
 	return ReadAgentStatus(key).State
 }
 
@@ -241,29 +228,6 @@ func FocusAgentSession(socketPath, sessionID string) error {
 	}
 	_, _ = bufio.NewReader(conn).ReadString('\n')
 	return nil
-}
-
-// readClaudeState reads the status file a Claude Code hook last wrote for
-// path, if any. Absent, unreadable, or unrecognized files all mean "no
-// known state" rather than an error — the hook simply may never have fired.
-func readClaudeState(path string) ClaudeState {
-	file := filepath.Join(claudeStatusDir(), strings.ReplaceAll(path, "/", "_")+".json")
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return ClaudeStateNone
-	}
-	var v struct {
-		State string `json:"state"`
-	}
-	if err := json.Unmarshal(data, &v); err != nil {
-		return ClaudeStateNone
-	}
-	switch ClaudeState(v.State) {
-	case ClaudeStateRunning, ClaudeStateWaiting, ClaudeStateAttention:
-		return ClaudeState(v.State)
-	default:
-		return ClaudeStateNone
-	}
 }
 
 // Rescan re-detects a single workspace at path, refreshing its branch and
@@ -1117,10 +1081,9 @@ func bareHeadBranch(bareDir string) string {
 
 func detectWorkspace(path string) Workspace {
 	ws := Workspace{
-		Path:        path,
-		Name:        filepath.Base(path),
-		Type:        TypePlain,
-		ClaudeState: readClaudeState(path),
+		Path: path,
+		Name: filepath.Base(path),
+		Type: TypePlain,
 	}
 
 	if bareDir, ok := bareGitDir(path); ok {
@@ -1205,8 +1168,8 @@ func listWorktreesGit(repoPath string) []WorktreeInfo {
 }
 
 // WorktreeStatus holds the status fields that require a handful of git
-// subprocess calls to compute (dirty, merged, pushed, last commit, Claude
-// turn state). Split out from listWorktrees so callers can fetch this
+// subprocess calls to compute (dirty, merged, pushed, last commit, sparse
+// dirs). Split out from listWorktrees so callers can fetch this
 // lazily, in the background, instead of blocking the initial scan on every
 // worktree in every repo.
 type WorktreeStatus struct {
@@ -1215,7 +1178,6 @@ type WorktreeStatus struct {
 	PushedRemote  bool
 	RemoteMissing bool
 	LastCommit    time.Time
-	ClaudeState   ClaudeState
 	SparseDirs    []string
 }
 
@@ -1243,8 +1205,7 @@ var annotateSem = make(chan struct{}, max(4, runtime.NumCPU()))
 // %(ahead-behind) (< 2.41) or anything else fails.
 func annotateWorktreeBatched(path, branch string) (WorktreeStatus, bool) {
 	s := WorktreeStatus{
-		Dirty:       hasUncommittedChanges(path),
-		ClaudeState: readClaudeState(path),
+		Dirty: hasUncommittedChanges(path),
 	}
 	named := branch != "" && branch != "HEAD (detached)"
 
@@ -1330,7 +1291,6 @@ func annotateWorktreeLegacy(path, branch string) WorktreeStatus {
 		MergedLocal:   isMergedToLocalMain(path),
 		PushedRemote:  isPushedToRemote(path, branch),
 		RemoteMissing: remoteBranchMissing(path, branch),
-		ClaudeState:   readClaudeState(path),
 		SparseDirs:    SparseDirs(path),
 	}
 }

@@ -11,8 +11,6 @@ import (
 type Config struct {
 	ScanPaths           []string           `toml:"scan_paths"`
 	ScanDepth           int                `toml:"scan_depth"`
-	Editor              string             `toml:"editor"`
-	Assistant           string             `toml:"assistant"`
 	SessionPrefix       string             `toml:"session_prefix"`
 	AutoAttachSingle    bool               `toml:"auto_attach_single"`
 	NerdFontIcons       bool               `toml:"nerd_font_icons"`
@@ -24,7 +22,6 @@ type Config struct {
 	ReviewImportCommand string             `toml:"review_import_command"`
 	DiffCommand         string             `toml:"diff_command"`
 	BranchPrefixes      []BranchPrefixRule `toml:"branch_prefixes"`
-	AssistantRules      []AssistantRule    `toml:"assistant_rules"`
 	Agents              []Agent            `toml:"agents"`
 	Appearance          Appearance         `toml:"appearance"`
 }
@@ -43,11 +40,6 @@ type Agent struct {
 type BranchPrefixRule struct {
 	Path   string `toml:"path"`
 	Prefix string `toml:"prefix"`
-}
-
-type AssistantRule struct {
-	Path      string `toml:"path"`
-	Assistant string `toml:"assistant"`
 }
 
 type Appearance struct {
@@ -72,30 +64,6 @@ func (c *Config) BranchPrefixFor(repoPath string) string {
 		}
 	}
 	return best
-}
-
-// AssistantFor returns the assistant configured for repoPath, using the
-// longest matching AssistantRules entry, or the global Assistant if none
-// matches.
-func (c *Config) AssistantFor(repoPath string) string {
-	repoPath = filepath.Clean(repoPath)
-
-	best := ""
-	bestLen := -1
-	for _, rule := range c.AssistantRules {
-		root := filepath.Clean(rule.Path)
-		if repoPath != root && !strings.HasPrefix(repoPath, root+string(filepath.Separator)) {
-			continue
-		}
-		if len(root) > bestLen {
-			bestLen = len(root)
-			best = rule.Assistant
-		}
-	}
-	if best != "" {
-		return best
-	}
-	return c.Assistant
 }
 
 func Load() (*Config, error) {
@@ -125,9 +93,6 @@ func Load() (*Config, error) {
 	for i := range cfg.BranchPrefixes {
 		cfg.BranchPrefixes[i].Path = expandHome(cfg.BranchPrefixes[i].Path)
 	}
-	for i := range cfg.AssistantRules {
-		cfg.AssistantRules[i].Path = expandHome(cfg.AssistantRules[i].Path)
-	}
 
 	return cfg, nil
 }
@@ -152,8 +117,6 @@ func defaults() *Config {
 	return &Config{
 		ScanPaths:           []string{"~/projects"},
 		ScanDepth:           1,
-		Editor:              "nvim .",
-		Assistant:           "claude",
 		SessionPrefix:       "",
 		AutoAttachSingle:    true,
 		NerdFontIcons:       true,
@@ -164,7 +127,6 @@ func defaults() *Config {
 		ReviewImportCommand: "hunk-gh-import-review {pr} --format apply | hunk session comment apply --stdin --repo .",
 		DiffCommand:         "hunk diff --watch",
 		Agents: []Agent{
-			{Name: "claude", Command: "claude"},
 			{Name: "opencode", Command: "opencode"},
 		},
 		Appearance: Appearance{Theme: "mocha"},

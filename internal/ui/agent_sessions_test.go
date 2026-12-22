@@ -23,11 +23,11 @@ func TestActiveViewThreeLevelAgentTree(t *testing.T) {
 					Session: "gwn-repo",
 					Index:   3,
 					Name:    "opencode",
-					State:   scanner.ClaudeStateWaiting,
+					State:   scanner.AgentStateWaiting,
 					Socket:  "/tmp/gwn-test.sock",
 					Sessions: []scanner.AgentSession{
-						{ID: "ses_1", Title: "Fix auth", State: scanner.ClaudeStateRunning, Active: true},
-						{ID: "ses_2", Title: "Refactor UI", State: scanner.ClaudeStateWaiting, Active: false},
+						{ID: "ses_1", Title: "Fix auth", State: scanner.AgentStateRunning, Active: true},
+						{ID: "ses_2", Title: "Refactor UI", State: scanner.AgentStateWaiting, Active: false},
 					},
 				},
 				{

@@ -8,13 +8,13 @@ var (
 	colSurface  = lipgloss.Color("#313244")
 	colSurface1 = lipgloss.Color("#45475a")
 	colOverlay  = lipgloss.Color("#6c7086")
-	colText    = lipgloss.Color("#cdd6f4")
-	colSubtext = lipgloss.Color("#a6adc8")
-	colBlue    = lipgloss.Color("#89b4fa")
-	colMauve   = lipgloss.Color("#cba6f7")
-	colGreen   = lipgloss.Color("#a6e3a1")
-	colYellow  = lipgloss.Color("#f9e2af")
-	colRed     = lipgloss.Color("#f38ba8")
+	colText     = lipgloss.Color("#cdd6f4")
+	colSubtext  = lipgloss.Color("#a6adc8")
+	colBlue     = lipgloss.Color("#89b4fa")
+	colMauve    = lipgloss.Color("#cba6f7")
+	colGreen    = lipgloss.Color("#a6e3a1")
+	colYellow   = lipgloss.Color("#f9e2af")
+	colRed      = lipgloss.Color("#f38ba8")
 
 	styleInput = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
@@ -96,11 +96,8 @@ var (
 	styleTreeGuide = lipgloss.NewStyle().
 			Foreground(colSurface1)
 
-	styleClaudeWaiting = lipgloss.NewStyle().
+	styleAgentHintWaiting = lipgloss.NewStyle().
 				Foreground(colGreen)
-
-	styleClaudeAttention = lipgloss.NewStyle().
-				Foreground(colRed)
 
 	// Agent row states, Herd vocabulary: idle=grey, working=green, blocked=red.
 	styleAgentIdle = lipgloss.NewStyle().
@@ -191,8 +188,8 @@ const (
 
 	iconAgent = "◇"
 
-	iconClaudeWaiting   = "◆"
-	iconClaudeAttention = "!"
+	iconAgentWaiting   = "◆"
+	iconAgentAttention = "!"
 )
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}

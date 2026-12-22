@@ -11,7 +11,7 @@ import (
 
 // TestReadAgentState confirms the reader round-trips a status file written
 // under the shared key scheme (tmux.AgentKey), and that unknown/missing
-// files degrade to ClaudeStateNone rather than erroring.
+// files degrade to AgentStateNone rather than erroring.
 func TestReadAgentState(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", dir)
@@ -26,17 +26,17 @@ func TestReadAgentState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := ReadAgentState(key); got != ClaudeStateAttention {
+	if got := ReadAgentState(key); got != AgentStateAttention {
 		t.Fatalf("ReadAgentState(%q) = %q, want attention", key, got)
 	}
-	if got := ReadAgentState("nope__missing"); got != ClaudeStateNone {
+	if got := ReadAgentState("nope__missing"); got != AgentStateNone {
 		t.Fatalf("missing key = %q, want none", got)
 	}
 
 	// An unrecognized state string is treated as no known state.
 	bad, _ := json.Marshal(map[string]any{"state": "bogus"})
 	_ = os.WriteFile(filepath.Join(statusDir, "s__bad.json"), bad, 0o644)
-	if got := ReadAgentState("s__bad"); got != ClaudeStateNone {
+	if got := ReadAgentState("s__bad"); got != AgentStateNone {
 		t.Fatalf("bogus state = %q, want none", got)
 	}
 }
@@ -64,7 +64,7 @@ func TestReadAgentStatus(t *testing.T) {
 	}
 
 	got := ReadAgentStatus(key)
-	if got.State != ClaudeStateRunning {
+	if got.State != AgentStateRunning {
 		t.Fatalf("State = %q, want running", got.State)
 	}
 	if got.Socket != "/tmp/gwn-abc.sock" {
@@ -73,10 +73,10 @@ func TestReadAgentStatus(t *testing.T) {
 	if len(got.Sessions) != 2 {
 		t.Fatalf("len(Sessions) = %d, want 2", len(got.Sessions))
 	}
-	if got.Sessions[0] != (AgentSession{ID: "ses_1", Title: "Fix auth", State: ClaudeStateRunning, Active: true}) {
+	if got.Sessions[0] != (AgentSession{ID: "ses_1", Title: "Fix auth", State: AgentStateRunning, Active: true}) {
 		t.Fatalf("Sessions[0] = %+v", got.Sessions[0])
 	}
-	if got.Sessions[1] != (AgentSession{ID: "ses_2", Title: "Refactor", State: ClaudeStateNone, Active: false}) {
+	if got.Sessions[1] != (AgentSession{ID: "ses_2", Title: "Refactor", State: AgentStateNone, Active: false}) {
 		t.Fatalf("Sessions[1] = %+v", got.Sessions[1])
 	}
 }

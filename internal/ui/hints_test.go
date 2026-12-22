@@ -361,7 +361,7 @@ func TestAgentRowAlignmentAndDynamicStateColumn(t *testing.T) {
 		t.Errorf("expected shell fallback for redundant cwd title, got:\n%s", row3)
 	}
 
-	ws[0].Worktrees[0].Agents[0].State = scanner.ClaudeStateRunning
+	ws[0].Worktrees[0].Agents[0].State = scanner.AgentStateRunning
 	m.all = ws
 	m.refilter()
 	for i := range m.filtered {

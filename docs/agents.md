@@ -19,10 +19,6 @@ Press `Tab` to switch to the **Active** view, then press `Ctrl+A` on a session t
 
 ```toml
 [[agents]]
-name    = "claude"
-command = "claude"
-
-[[agents]]
 name    = "opencode"
 command = "opencode"
 ```
