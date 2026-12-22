@@ -38,6 +38,7 @@ Select a bare repo and press `Ctrl+R`:
 1. `gwn` lists open PRs via `gh pr list` (with fuzzy filtering, direct PR number/URL checkout, and GitHub search).
 2. Pressing `Enter` fetches the PR head (`git fetch origin pull/<n>/head:pr-<n>`) and creates a worktree for it.
 3. The tmux session opens with its `diff` window running `review_command` (default: `hunk diff --watch origin/main...HEAD`).
+4. It also gets a review agent window running `review_agent_command` (default: `opencode --prompt {prompt}`), selected on open. `{prompt}` is replaced with the shell-quoted `review_prompt`, which by default asks the agent to review PR #`{pr}` using the `code-review` skill. Set `review_agent_command = ""` to disable. This only happens when the session is first created; reopening an existing session doesn't spawn another agent.
 
 Press `Ctrl+Y` on a PR worktree to run `review_import_command` and import GitHub review comments into the active review session.
 

@@ -8,6 +8,7 @@ When you open a workspace:
 2. Otherwise, `gwn` creates a new session with two base windows:
    - Window 1 `diff` — runs `review_command` for PR worktrees (opened via `Ctrl+R`), or `diff_command` otherwise
    - Window 2 `shell` — a plain shell (selected on open)
+   - For PR worktrees only, a review agent window running `review_agent_command` (selected on open instead of `shell`) — see [workflows.md](workflows.md#reviewing-a-pr)
 
 Session names are derived from the directory name (or `reponame-branchname` for worktrees), with non-alphanumeric characters replaced by `-`.
 

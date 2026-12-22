@@ -848,6 +848,34 @@ func ReviewWindow(branch, reviewCmd string) (cmd string) {
 	return strings.ReplaceAll(reviewCmd, "{pr}", match[1])
 }
 
+// ReviewAgent returns the agent window to launch alongside a fresh PR review
+// session: "{pr}" is substituted in both templates, then "{prompt}" in
+// agentCmd is replaced with the shell-quoted prompt. The window name is the
+// sanitized base name of the command's executable. Returns empty strings for
+// a non-PR branch or an empty agentCmd.
+func ReviewAgent(branch, agentCmd, prompt string) (name, cmd string) {
+	match := PRBranchPattern.FindStringSubmatch(branch)
+	fields := strings.Fields(agentCmd)
+	if match == nil || len(fields) == 0 {
+		return "", ""
+	}
+	pr := match[1]
+	prompt = strings.ReplaceAll(prompt, "{pr}", pr)
+	cmd = strings.ReplaceAll(agentCmd, "{pr}", pr)
+	cmd = strings.ReplaceAll(cmd, "{prompt}", shellQuote(prompt))
+	name = strings.Trim(nonWindowChars.ReplaceAllString(filepath.Base(fields[0]), "-"), "-")
+	if name == "" || name == "diff" || name == "shell" {
+		name = "agent"
+	}
+	return name, cmd
+}
+
+var nonWindowChars = regexp.MustCompile(`[^a-zA-Z0-9-]`)
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func cleanGitOutput(out []byte, err error) string {
 	msg := strings.TrimSpace(string(out))
 	if msg == "" {

@@ -37,8 +37,8 @@ func sanitize(prefix, s string) string {
 // attached client detaches. Only safe to call when nothing else is reading
 // os.Stdin — for callers running inside a bubbletea Program, use PrepareOpen
 // instead and run the returned command via tea.ExecProcess.
-func OpenWorkspace(session, dir, diffCmd string) error {
-	cmd, err := PrepareOpen(session, dir, diffCmd)
+func OpenWorkspace(session, dir, diffCmd string, agent StartupAgent) error {
+	cmd, err := PrepareOpen(session, dir, diffCmd, agent)
 	if err != nil {
 		return err
 	}
@@ -59,13 +59,14 @@ func OpenWorkspace(session, dir, diffCmd string) error {
 // A freshly created session gets exactly two windows: "diff" (window 1,
 // running diffCmd — cfg.ReviewCommand for a PR worktree, cfg.DiffCommand
 // otherwise) and "shell" (window 2, left at an interactive shell, and
-// selected on open). Agents are no longer auto-launched here; they're
-// spawned on demand as their own windows via SpawnAgent.
+// selected on open). If agent.Command is set (e.g. a review agent for a PR
+// worktree), a third agent window is created and selected instead of shell.
+// Other agents are spawned on demand as their own windows via SpawnAgent.
 //
 // Setup here never touches stdio, so it's safe to call while another process
 // (like a bubbletea Program) is reading os.Stdin. Only the returned attach
 // command needs exclusive access to the terminal.
-func PrepareOpen(session, dir, diffCmd string) (*exec.Cmd, error) {
+func PrepareOpen(session, dir, diffCmd string, agent StartupAgent) (*exec.Cmd, error) {
 	if HasSession(session) {
 		if InsideTmux() {
 			return nil, SwitchClient(session)
@@ -83,8 +84,24 @@ func PrepareOpen(session, dir, diffCmd string) (*exec.Cmd, error) {
 	if err := NewWindow(session, "shell", dir); err != nil {
 		return nil, err
 	}
-	if err := SelectWindow(session, "shell"); err != nil {
+	selected := "shell"
+	if agent.Command != "" {
+		if err := createAgentWindow(session, dir, agent.Name); err != nil {
+			return nil, err
+		}
+		selected = agent.Name
+	}
+	if err := SelectWindow(session, selected); err != nil {
 		return nil, err
+	}
+	start := func() error {
+		if err := SendKeysToWindow(session, "diff", diffCmd); err != nil {
+			return err
+		}
+		if agent.Command != "" {
+			return SendKeysToWindow(session, agent.Name, agent.Command)
+		}
+		return nil
 	}
 
 	if InsideTmux() {
@@ -93,12 +110,12 @@ func PrepareOpen(session, dir, diffCmd string) (*exec.Cmd, error) {
 		if err := SwitchClient(session); err != nil {
 			return nil, err
 		}
-		return nil, SendKeysToWindow(session, "diff", diffCmd)
+		return nil, start()
 	}
 
 	// Outside tmux: send keys before attaching (attach blocks; programs will
 	// receive SIGWINCH and redraw once the terminal resizes on attach).
-	if err := SendKeysToWindow(session, "diff", diffCmd); err != nil {
+	if err := start(); err != nil {
 		return nil, err
 	}
 	return AttachSessionCmd(session), nil
@@ -130,11 +147,7 @@ func AgentWindowName(base string, taken map[string]bool) string {
 // which an integration (e.g. the opencode plugin) reads to write per-window
 // status files gwn can later match back to this exact agent row.
 func SpawnAgent(session, dir, windowName, command string) error {
-	key := "GWN_AGENT_KEY=" + AgentKey(session, windowName)
-	if err := NewWindow(session, windowName, dir, key); err != nil {
-		return fmt.Errorf("new-window: %w", err)
-	}
-	if err := DisableAutomaticRename(session, windowName); err != nil {
+	if err := createAgentWindow(session, dir, windowName); err != nil {
 		return err
 	}
 	if err := SendKeysToWindow(session, windowName, command); err != nil {
@@ -150,4 +163,19 @@ func SpawnAgent(session, dir, windowName, command string) error {
 // characters inside either part.
 func AgentKey(session, window string) string {
 	return session + "__" + window
+}
+
+// StartupAgent is an agent window PrepareOpen launches alongside a freshly
+// created session. The zero value means none.
+type StartupAgent struct {
+	Name    string
+	Command string
+}
+
+func createAgentWindow(session, dir, windowName string) error {
+	key := "GWN_AGENT_KEY=" + AgentKey(session, windowName)
+	if err := NewWindow(session, windowName, dir, key); err != nil {
+		return fmt.Errorf("new-window: %w", err)
+	}
+	return DisableAutomaticRename(session, windowName)
 }

@@ -136,6 +136,7 @@ vim_mode           = true
 default_git_host   = "github.com"
 clone_protocol     = "https"
 review_command     = "hunk diff --watch origin/main...HEAD"
+review_agent_command = "opencode --prompt {prompt}"  # launched in new PR review sessions; "" disables
 diff_command       = "hunk diff --watch"
 
 [[agents]]

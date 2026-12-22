@@ -20,6 +20,8 @@ type Config struct {
 	CloneProtocol       string             `toml:"clone_protocol"`
 	ReviewCommand       string             `toml:"review_command"`
 	ReviewImportCommand string             `toml:"review_import_command"`
+	ReviewAgentCommand  string             `toml:"review_agent_command"`
+	ReviewPrompt        string             `toml:"review_prompt"`
 	DiffCommand         string             `toml:"diff_command"`
 	BranchPrefixes      []BranchPrefixRule `toml:"branch_prefixes"`
 	Agents              []Agent            `toml:"agents"`
@@ -125,6 +127,8 @@ func defaults() *Config {
 		CloneProtocol:       "https",
 		ReviewCommand:       "hunk diff --watch origin/main...HEAD",
 		ReviewImportCommand: "hunk-gh-import-review {pr} --format apply | hunk session comment apply --stdin --repo .",
+		ReviewAgentCommand:  "opencode --prompt {prompt}",
+		ReviewPrompt:        "Use the code-review skill to review PR #{pr}. The PR head is checked out in this worktree; review its changes since the merge-base with the PR's base branch. Use `gh pr view {pr}` for the base branch, description, and linked issue.",
 		DiffCommand:         "hunk diff --watch",
 		Agents: []Agent{
 			{Name: "opencode", Command: "opencode"},

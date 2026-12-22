@@ -4263,16 +4263,19 @@ func (m Model) openSelected() tea.Cmd {
 // openPath prepares and opens a tmux session for dir/sessionName. The "diff"
 // window runs cfg.ReviewCommand (substituted for that PR number) if branch
 // matches the "pr-<n>" convention CheckoutPR creates, else cfg.DiffCommand.
+// A fresh PR session also gets a review agent window (cfg.ReviewAgentCommand).
 func (m Model) openPath(dir, sessionName, branch string) tea.Cmd {
 	diffCmd := scanner.ReviewWindow(branch, m.cfg.ReviewCommand)
 	if diffCmd == "" {
 		diffCmd = m.cfg.DiffCommand
 	}
+	agentName, agentCmd := scanner.ReviewAgent(branch, m.cfg.ReviewAgentCommand, m.cfg.ReviewPrompt)
+	agent := tmux.StartupAgent{Name: agentName, Command: agentCmd}
 
 	st := m.st
 
 	return func() tea.Msg {
-		attachCmd, err := tmux.PrepareOpen(sessionName, dir, diffCmd)
+		attachCmd, err := tmux.PrepareOpen(sessionName, dir, diffCmd, agent)
 		if err != nil {
 			return errMsg(err)
 		}

@@ -60,8 +60,9 @@ func runReview(cmd *cobra.Command, args []string) error {
 	if diffCmd == "" {
 		diffCmd = cfg.DiffCommand
 	}
+	agentName, agentCmd := scanner.ReviewAgent(branch, cfg.ReviewAgentCommand, cfg.ReviewPrompt)
 
-	if err := tmux.OpenWorkspace(sessionName, worktreePath, diffCmd); err != nil {
+	if err := tmux.OpenWorkspace(sessionName, worktreePath, diffCmd, tmux.StartupAgent{Name: agentName, Command: agentCmd}); err != nil {
 		return err
 	}
 
