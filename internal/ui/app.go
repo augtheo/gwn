@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augtheo/gwn/internal/config"
@@ -121,6 +122,10 @@ type resourceUsageMsg struct {
 	agents map[string][]scanner.AgentWindow
 	err    error
 }
+type resourceOnlyMsg struct {
+	usage map[string]tmux.ResourceUsage
+	err   error
+}
 
 type mode int
 
@@ -155,6 +160,11 @@ type Model struct {
 	// worktrees that currently have a live tmux session attached — the ones
 	// actually being worked on — instead of the full scanned tree.
 	activeView bool
+
+	// showResources, toggled by Ctrl+O (default from cfg.ShowResources),
+	// shows the per-session memory/CPU column. Usage is only computed while
+	// it's on.
+	showResources bool
 
 	mode         mode
 	pendingG     bool // "g" seen, waiting for a second "g" (gg = go to top)
@@ -261,6 +271,7 @@ func New(cfg *config.Config, st *state.State, workspaces []scanner.Workspace) Mo
 		mode:          modeInsert,
 		fetchingPaths: make(map[string]bool),
 		activeView:    true,
+		showResources: cfg.ShowResources,
 	}
 	if cfg.VimMode {
 		m.mode = modeNormal
@@ -271,7 +282,7 @@ func New(cfg *config.Config, st *state.State, workspaces []scanner.Workspace) Mo
 }
 
 func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{textinput.Blink, resourceUsageCmd()}
+	cmds := []tea.Cmd{textinput.Blink, resourceUsageCmd(m.showResources)}
 	for _, ws := range m.all {
 		cmds = append(cmds, annotateWorktreesCmd(ws))
 	}
@@ -295,6 +306,44 @@ func annotateWorktreesCmd(ws scanner.Workspace) tea.Cmd {
 		})
 	}
 	return tea.Batch(cmds...)
+}
+
+// AnnotateAll runs every worktree annotation Init would start, blocking until
+// all finish. Used by GWN_TRACE=exit to benchmark startup headlessly.
+func AnnotateAll(workspaces []scanner.Workspace) {
+	cmds := []tea.Cmd{resourceUsageCmd(false)}
+	for _, ws := range workspaces {
+		cmds = append(cmds, annotateWorktreesCmd(ws))
+	}
+	runBatch(tea.Batch(cmds...))
+}
+
+func runBatch(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	batch, ok := msg.(tea.BatchMsg)
+	if !ok {
+		return []tea.Msg{msg}
+	}
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		out []tea.Msg
+	)
+	for _, c := range batch {
+		wg.Add(1)
+		go func(c tea.Cmd) {
+			defer wg.Done()
+			ms := runBatch(c)
+			mu.Lock()
+			out = append(out, ms...)
+			mu.Unlock()
+		}(c)
+	}
+	wg.Wait()
+	return out
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -410,6 +459,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+g":
 			m.startCloneRepo()
 			return m, nil
+		case "ctrl+o":
+			return m, m.toggleResources()
 		case "ctrl+f":
 			if m.mode == modeVisual {
 				return m, m.startFetchVisualSelection()
@@ -624,13 +675,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyWorktreeStatus(msg)
 		return m, nil
 
+	case resourceOnlyMsg:
+		if msg.err == nil && m.showResources {
+			m.applyResourceUsage(msg.usage)
+		}
+		return m, nil
+
 	case resourceUsageMsg:
-		if msg.err == nil {
+		if msg.err == nil && msg.usage != nil && m.showResources {
 			m.applyResourceUsage(msg.usage)
 		}
 		wasRunning := m.anyAgentRunning()
 		m.applyAgents(msg.agents)
-		cmds := []tea.Cmd{resourceUsageTick()}
+		cmds := []tea.Cmd{resourceUsageTick(m.showResources)}
 		// Kick the spinner loop when a running agent first appears and no
 		// other loader is already driving it, so its spinner animates.
 		if !wasRunning && m.anyAgentRunning() && !m.anyLoaderActive() {
@@ -1347,6 +1404,7 @@ func (m Model) footerHints() (string, lipgloss.Color, []keyHint, []keyHint) {
 		global := []keyHint{
 			{key: "tab", desc: tabDesc, global: true},
 			{key: "^g", desc: "clone repo", global: true},
+			{key: "^o", desc: "resources", global: true},
 			{key: "^p", desc: "prune merged", global: true},
 			{key: "q", desc: "quit", global: true},
 		}
@@ -1402,6 +1460,7 @@ func (m Model) footerHints() (string, lipgloss.Color, []keyHint, []keyHint) {
 		global := []keyHint{
 			{key: "tab", desc: tabDesc, global: true},
 			{key: "^g", desc: "clone repo", global: true},
+			{key: "^o", desc: "resources", global: true},
 			{key: "^p", desc: "prune merged", global: true},
 		}
 		return "INSERT", colGreen, local, global
@@ -1423,6 +1482,7 @@ func (m Model) footerHints() (string, lipgloss.Color, []keyHint, []keyHint) {
 	global := []keyHint{
 		{key: "tab", desc: tabDesc, global: true},
 		{key: "^g", desc: "clone repo", global: true},
+		{key: "^o", desc: "resources", global: true},
 		{key: "^p", desc: "prune merged", global: true},
 		{key: "esc/^c", desc: "quit", global: true},
 	}
@@ -2124,8 +2184,15 @@ func (m Model) renderStatusBlock(dirty, mergedLocal, pushedRemote bool, lastComm
 		padLeftBg(mergedCol, colMerged, rowBg) +
 		padLeftBg(pushedCol, colPushed, rowBg) +
 		padLeftBg(ageCol, colAge, rowBg) +
-		padLeftBg(m.renderResourceUsage(hasSession, memoryBytes, cpuPercent, rowBg), colUsage, rowBg) +
+		m.renderUsageCol(hasSession, memoryBytes, cpuPercent, rowBg) +
 		padLeftBg(claudeCol, colClaude, rowBg)
+}
+
+func (m Model) renderUsageCol(hasSession bool, memoryBytes uint64, cpuPercent float64, rowBg lipgloss.Color) string {
+	if !m.showResources {
+		return ""
+	}
+	return padLeftBg(m.renderResourceUsage(hasSession, memoryBytes, cpuPercent, rowBg), colUsage, rowBg)
 }
 
 func (m Model) renderResourceUsage(hasSession bool, memoryBytes uint64, cpuPercent float64, rowBg lipgloss.Color) string {
@@ -3681,35 +3748,52 @@ func spinnerTick() tea.Cmd {
 	})
 }
 
-func resourceUsageTick() tea.Cmd {
+func resourceUsageTick(withUsage bool) tea.Cmd {
 	return tea.Tick(5*time.Second, func(time.Time) tea.Msg {
-		return resourceUsageCmd()()
+		return resourceUsageCmd(withUsage)()
 	})
 }
 
-func resourceUsageCmd() tea.Cmd {
+// resourceUsageCmd refreshes agent windows, plus per-session memory/CPU
+// (a `ps` walk) only when withUsage is set, i.e. the column is shown.
+func resourceUsageCmd(withUsage bool) tea.Cmd {
 	return func() tea.Msg {
-		usage, err := tmux.SessionResourceUsage()
-		return resourceUsageMsg{usage: usage, err: err, agents: scanAgents()}
+		msg := resourceUsageMsg{agents: ScanAgents()}
+		if withUsage {
+			msg.usage, msg.err = tmux.SessionResourceUsage()
+		}
+		return msg
 	}
 }
 
-// scanAgents lists the agent windows (with current status) of every live
+// toggleResources implements Ctrl+O: show/hide the memory/CPU column. When
+// turned on, fetch usage immediately rather than waiting for the next tick.
+func (m *Model) toggleResources() tea.Cmd {
+	m.showResources = !m.showResources
+	if !m.showResources {
+		return nil
+	}
+	return func() tea.Msg {
+		usage, err := tmux.SessionResourceUsage()
+		return resourceOnlyMsg{usage: usage, err: err}
+	}
+}
+
+// ScanAgents lists the agent windows (with current status) of every live
 // tmux session, keyed by session name. Called on the resource tick so the
 // active view's agent rows appear/disappear and update their idle/working/
-// blocked state while gwn is open, not just at startup. Mirrors the
-// non-fixed-window rule in cmd/root.go's agentWindows.
-func scanAgents() map[string][]scanner.AgentWindow {
-	sessions, err := tmux.ListSessions()
+// blocked state while gwn is open, and by cmd/root.go at startup. Every
+// window other than the fixed diff/shell windows is an agent.
+//
+// Every live session has a key (nil value if it has no agents), so callers
+// can also use the result as the set of live sessions.
+func ScanAgents() map[string][]scanner.AgentWindow {
+	all, err := tmux.ListAllWindows()
 	if err != nil {
 		return nil
 	}
-	out := make(map[string][]scanner.AgentWindow)
-	for _, session := range sessions {
-		windows, err := tmux.ListWindows(session)
-		if err != nil {
-			continue
-		}
+	out := make(map[string][]scanner.AgentWindow, len(all))
+	for session, windows := range all {
 		var agents []scanner.AgentWindow
 		for _, w := range windows {
 			if w.Name == "diff" || w.Name == "shell" {

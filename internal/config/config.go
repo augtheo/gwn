@@ -17,6 +17,7 @@ type Config struct {
 	AutoAttachSingle    bool               `toml:"auto_attach_single"`
 	NerdFontIcons       bool               `toml:"nerd_font_icons"`
 	VimMode             bool               `toml:"vim_mode"`
+	ShowResources       bool               `toml:"show_resources"`
 	DefaultGitHost      string             `toml:"default_git_host"`
 	CloneProtocol       string             `toml:"clone_protocol"`
 	ReviewCommand       string             `toml:"review_command"`

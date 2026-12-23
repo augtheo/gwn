@@ -115,6 +115,35 @@ func ListWindows(session string) ([]Window, error) {
 	return windows, nil
 }
 
+// ListAllWindows returns the windows of every session, keyed by session
+// name, from a single tmux call. Every live session has at least one window,
+// so the keys are also the full set of live sessions.
+func ListAllWindows() (map[string][]Window, error) {
+	out, err := exec.Command("tmux", "list-windows", "-a",
+		"-F", "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_title}\t#{window_active}").Output()
+	if err != nil {
+		return nil, err
+	}
+	all := make(map[string][]Window)
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		parts := strings.SplitN(line, "\t", 5)
+		if len(parts) != 5 {
+			continue
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil {
+			continue
+		}
+		all[parts[0]] = append(all[parts[0]], Window{
+			Index:  idx,
+			Name:   parts[2],
+			Title:  parts[3],
+			Active: strings.TrimSpace(parts[4]) == "1",
+		})
+	}
+	return all, nil
+}
+
 // JumpToWindow brings the given window of a session to the foreground: it
 // switches the client to the session and selects the window by name when
 // already inside tmux, or returns an attach command targeting the session

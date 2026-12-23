@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"github.com/augtheo/gwn/internal/config"
 	"github.com/augtheo/gwn/internal/scanner"
@@ -28,7 +29,22 @@ func Execute() {
 	}
 }
 
+// GWN_TRACE=1 prints startup phase timings to stderr; GWN_TRACE=exit also
+// runs the background worktree annotation synchronously and exits instead of
+// starting the TUI, so startup can be benchmarked headlessly.
+var traceMode = os.Getenv("GWN_TRACE")
+
+func trace(start time.Time, phase string) time.Time {
+	now := time.Now()
+	if traceMode != "" {
+		fmt.Fprintf(os.Stderr, "gwn trace: %-12s %8.1fms\n", phase, float64(now.Sub(start).Microseconds())/1000)
+	}
+	return now
+}
+
 func runTUI(cmd *cobra.Command, args []string) error {
+	t0 := time.Now()
+	t := t0
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
@@ -38,15 +54,32 @@ func runTUI(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("state: %w", err)
 	}
+	t = trace(t, "load")
 
-	if pruneOrphaned(st) {
-		_ = st.Save()
-	}
+	agentsCh := make(chan map[string][]scanner.AgentWindow, 1)
+	go func() { agentsCh <- ui.ScanAgents() }()
 
 	workspaces := scanner.Scan(cfg.ScanPaths, cfg.ScanDepth)
-	reconcile(workspaces, st)
+	t = trace(t, "scan")
+	agents := <-agentsCh
+	t = trace(t, "tmux")
+
+	if pruneOrphaned(st, agents) {
+		_ = st.Save()
+	}
+	reconcile(workspaces, st, agents)
+	t = trace(t, "reconcile")
 	sortByMRU(workspaces, st)
 	workspaces = moveCurrentFirst(workspaces)
+	t = trace(t, "sort")
+	trace(t0, "startup")
+
+	if traceMode == "exit" {
+		ui.AnnotateAll(workspaces)
+		trace(t, "annotate")
+		trace(t0, "total")
+		return nil
+	}
 
 	if cfg.AutoAttachSingle && len(workspaces) == 1 {
 		ws := workspaces[0]
@@ -64,19 +97,14 @@ func runTUI(cmd *cobra.Command, args []string) error {
 // e.g. a worktree deleted through lazygit or a plain `git worktree remove`,
 // which gwn's own UI never sees. Any live tmux session tied to that path is
 // killed before the entry is dropped. Reports whether state was changed.
-func pruneOrphaned(st *state.State) bool {
-	sessions, _ := tmux.ListSessions()
-	active := make(map[string]bool, len(sessions))
-	for _, s := range sessions {
-		active[s] = true
-	}
-
+// live is keyed by every live tmux session (see ui.ScanAgents).
+func pruneOrphaned(st *state.State, live map[string][]scanner.AgentWindow) bool {
 	changed := false
 	for path, ws := range st.Workspaces {
 		if _, err := os.Stat(path); err == nil {
 			continue
 		}
-		if ws.TmuxSession != "" && active[ws.TmuxSession] {
+		if _, ok := live[ws.TmuxSession]; ws.TmuxSession != "" && ok {
 			_ = tmux.KillSession(ws.TmuxSession)
 		}
 		st.Remove(path)
@@ -85,69 +113,29 @@ func pruneOrphaned(st *state.State) bool {
 	return changed
 }
 
-func reconcile(workspaces []scanner.Workspace, st *state.State) {
-	activeSessions := make(map[string]bool)
-	sessions, _ := tmux.ListSessions()
-	resources, _ := tmux.SessionResourceUsage()
-	for _, s := range sessions {
-		activeSessions[s] = true
-	}
-
+// reconcile marks workspaces/worktrees whose recorded tmux session is live
+// and attaches its agent windows. Resource usage is filled in by the UI's
+// first resource tick rather than here, to keep `ps` off the startup path.
+func reconcile(workspaces []scanner.Workspace, st *state.State, live map[string][]scanner.AgentWindow) {
 	for i := range workspaces {
 		ws := st.Workspaces[workspaces[i].Path]
-		if ws.TmuxSession != "" && activeSessions[ws.TmuxSession] {
+		if agents, ok := live[ws.TmuxSession]; ws.TmuxSession != "" && ok {
 			workspaces[i].HasSession = true
 			workspaces[i].TmuxSession = ws.TmuxSession
-			workspaces[i].MemoryBytes = resources[ws.TmuxSession].MemoryBytes
-			workspaces[i].CPUPercent = resources[ws.TmuxSession].CPUPercent
-			workspaces[i].Agents = agentWindows(ws.TmuxSession)
+			workspaces[i].Agents = agents
 		}
 		for j := range workspaces[i].Worktrees {
-			wt := workspaces[i].Worktrees[j]
-			// find session for this worktree path in state
-			if stWs, ok := st.Workspaces[wt.Path]; ok {
-				if stWs.TmuxSession != "" && activeSessions[stWs.TmuxSession] {
-					workspaces[i].Worktrees[j].HasSession = true
-					workspaces[i].Worktrees[j].TmuxSession = stWs.TmuxSession
-					workspaces[i].Worktrees[j].MemoryBytes = resources[stWs.TmuxSession].MemoryBytes
-					workspaces[i].Worktrees[j].CPUPercent = resources[stWs.TmuxSession].CPUPercent
-					workspaces[i].Worktrees[j].Agents = agentWindows(stWs.TmuxSession)
-				}
+			stWs, ok := st.Workspaces[workspaces[i].Worktrees[j].Path]
+			if !ok || stWs.TmuxSession == "" {
+				continue
+			}
+			if agents, ok := live[stWs.TmuxSession]; ok {
+				workspaces[i].Worktrees[j].HasSession = true
+				workspaces[i].Worktrees[j].TmuxSession = stWs.TmuxSession
+				workspaces[i].Worktrees[j].Agents = agents
 			}
 		}
 	}
-}
-
-// fixedWindows are the non-agent windows gwn creates for every session
-// (see tmux.PrepareOpen). Every other window is an agent window gwn spawned
-// via the agent picker, so agentWindows treats "not fixed" as "is an agent".
-var fixedWindows = map[string]bool{"diff": true, "shell": true}
-
-// agentWindows lists the agent tmux windows currently live in session: every
-// window that isn't one of the fixed diff/shell windows. Returns nil if the
-// session has none (or tmux can't be queried).
-func agentWindows(session string) []scanner.AgentWindow {
-	windows, err := tmux.ListWindows(session)
-	if err != nil {
-		return nil
-	}
-	var agents []scanner.AgentWindow
-	for _, w := range windows {
-		if fixedWindows[w.Name] {
-			continue
-		}
-		st := scanner.ReadAgentStatus(tmux.AgentKey(session, w.Name))
-		agents = append(agents, scanner.AgentWindow{
-			Session:  session,
-			Index:    w.Index,
-			Name:     w.Name,
-			Title:    w.Title,
-			State:    st.State,
-			Socket:   st.Socket,
-			Sessions: st.Sessions,
-		})
-	}
-	return agents
 }
 
 // moveCurrentFirst reorders workspaces so the one gwn was launched from (e.g.

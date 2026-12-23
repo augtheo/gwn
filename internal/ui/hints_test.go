@@ -261,6 +261,35 @@ func TestDeleteConfirmBoxAndVisualPolish(t *testing.T) {
 	}
 }
 
+func TestResourceColumnToggle(t *testing.T) {
+	ws := []scanner.Workspace{{
+		Name: "gwn", Path: "/tmp/gwn", Type: scanner.TypeGitRepo,
+		HasSession: true, TmuxSession: "gwn", MemoryBytes: 300 << 20, CPUPercent: 12,
+	}}
+	m := New(&config.Config{VimMode: true}, &state.State{}, ws)
+	m.width = 100
+	m.height = 24
+	m.refilter()
+
+	row := m.renderItem(0)
+	if strings.Contains(row, "12%") {
+		t.Errorf("expected usage hidden by default:\n%s", row)
+	}
+	if cmd := m.toggleResources(); cmd == nil || !m.showResources {
+		t.Fatalf("expected toggle on to fetch usage")
+	}
+	shown := m.renderItem(0)
+	if !strings.Contains(shown, "12%") {
+		t.Errorf("expected usage shown after toggle:\n%s", shown)
+	}
+	if lipgloss.Width(row) != lipgloss.Width(shown) {
+		t.Errorf("row width changed: %d vs %d", lipgloss.Width(row), lipgloss.Width(shown))
+	}
+	if cmd := m.toggleResources(); cmd != nil || m.showResources {
+		t.Errorf("expected toggle off with no fetch")
+	}
+}
+
 func TestAgentDisplayNameAndTitle(t *testing.T) {
 	if got := agentDisplayName(".opencode-wrapp"); got != "opencode" {
 		t.Errorf("got %q, want %q", got, "opencode")

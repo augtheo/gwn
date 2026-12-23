@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -280,8 +282,7 @@ func sanitizePathSegment(s string) string {
 // used for the <repo>/.bare + <repo>/<branch> worktree layout.
 func bareGitDir(path string) (string, bool) {
 	dir := filepath.Join(path, ".bare")
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "--is-bare-repository").Output()
-	if err != nil || strings.TrimSpace(string(out)) != "true" {
+	if !isGitDir(dir) {
 		return "", false
 	}
 	return dir, true
@@ -310,6 +311,10 @@ func SparseDirs(worktreePath string) []string {
 	if err != nil || strings.TrimSpace(string(out)) != "true" {
 		return nil
 	}
+	return sparseCheckoutList(worktreePath)
+}
+
+func sparseCheckoutList(worktreePath string) []string {
 	listOut, err := exec.Command("git", "-C", worktreePath, "sparse-checkout", "list").Output()
 	if err != nil {
 		return nil
@@ -1026,6 +1031,11 @@ func OptimizeMonorepo(repoPath string) error {
 }
 
 func isMonorepo(gitDir string) bool {
+	if dir, ok := adminDir(gitDir); ok {
+		if v, ok := readConfigBool(dir, "gwn", "monorepo"); ok {
+			return v
+		}
+	}
 	out, err := exec.Command("git", "-C", gitDir, "config", "--bool", "--get", "gwn.monorepo").Output()
 	return err == nil && strings.TrimSpace(string(out)) == "true"
 }
@@ -1146,6 +1156,13 @@ func detectWorkspace(path string) Workspace {
 }
 
 func listWorktrees(repoPath string) []WorktreeInfo {
+	if wts, ok := listWorktreesFS(repoPath); ok {
+		return wts
+	}
+	return listWorktreesGit(repoPath)
+}
+
+func listWorktreesGit(repoPath string) []WorktreeInfo {
 	cmd := exec.Command("git", "-C", repoPath, "worktree", "list", "--porcelain")
 	out, err := cmd.Output()
 	if err != nil {
@@ -1206,6 +1223,107 @@ type WorktreeStatus struct {
 // this works for linked worktrees too, since git resolves refs against the
 // shared repo regardless of which worktree's directory the command runs from.
 func AnnotateWorktree(path, branch string) WorktreeStatus {
+	annotateSem <- struct{}{}
+	defer func() { <-annotateSem }()
+	if s, ok := annotateWorktreeBatched(path, branch); ok {
+		return s
+	}
+	return annotateWorktreeLegacy(path, branch)
+}
+
+// annotateSem caps concurrent annotations. The UI starts one per worktree at
+// launch; unbounded, that's hundreds of simultaneous git processes fighting
+// the TUI for CPU.
+var annotateSem = make(chan struct{}, max(4, runtime.NumCPU()))
+
+// annotateWorktreeBatched computes the same status as annotateWorktreeLegacy
+// with three git processes instead of ~10: status, one for-each-ref
+// (ref existence, %(ahead-behind:HEAD) for the ancestry checks, and commit
+// date), and one config lookup. ok is false if git doesn't support
+// %(ahead-behind) (< 2.41) or anything else fails.
+func annotateWorktreeBatched(path, branch string) (WorktreeStatus, bool) {
+	s := WorktreeStatus{
+		Dirty:       hasUncommittedChanges(path),
+		ClaudeState: readClaudeState(path),
+	}
+	named := branch != "" && branch != "HEAD (detached)"
+
+	refs := []string{"refs/heads/main", "refs/heads/master"}
+	if named {
+		refs = append(refs, "refs/remotes/origin/"+branch, "refs/heads/"+branch)
+	}
+	args := append([]string{"-C", path, "for-each-ref",
+		"--format=%(refname)%00%(ahead-behind:HEAD)%00%(committerdate:iso-strict)"}, refs...)
+	out, err := exec.Command("git", args...).Output()
+	if err != nil {
+		return s, false
+	}
+	// behind[ref] = commits in HEAD that ref lacks; 0 means HEAD is an
+	// ancestor of ref (what merge-base --is-ancestor HEAD ref checks).
+	behind := make(map[string]string)
+	dates := make(map[string]string)
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		parts := strings.Split(line, "\x00")
+		if len(parts) != 3 {
+			continue
+		}
+		ab := strings.Fields(parts[1])
+		if len(ab) != 2 {
+			return s, false
+		}
+		behind[parts[0]] = ab[1]
+		dates[parts[0]] = parts[2]
+	}
+
+	for _, main := range []string{"refs/heads/main", "refs/heads/master"} {
+		if b, ok := behind[main]; ok {
+			s.MergedLocal = b == "0"
+			break
+		}
+	}
+	remoteRef := "refs/remotes/origin/" + branch
+	_, remoteExists := behind[remoteRef]
+	if named {
+		s.PushedRemote = remoteExists && behind[remoteRef] == "0"
+	}
+
+	if d, ok := dates["refs/heads/"+branch]; named && ok {
+		if t, err := time.Parse(time.RFC3339, d); err == nil {
+			s.LastCommit = t
+		}
+	} else {
+		s.LastCommit = lastCommitTime(path)
+	}
+
+	upstreamKey := "branch." + branch + ".remote"
+	pattern := `^(core\.sparsecheckout|` + regexp.QuoteMeta(upstreamKey) + `)$`
+	out, err = exec.Command("git", "-C", path, "config", "-z", "--get-regexp", pattern).Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			return s, false
+		}
+	}
+	var sparse, hasUpstream bool
+	for _, entry := range strings.Split(string(out), "\x00") {
+		key, val, hasVal := strings.Cut(entry, "\n")
+		switch key {
+		case "core.sparsecheckout":
+			sparse = !hasVal || parseGitBool(val)
+		case upstreamKey:
+			hasUpstream = strings.TrimSpace(val) != ""
+		}
+	}
+	if branch != "" && !PRBranchPattern.MatchString(branch) && hasUpstream {
+		s.RemoteMissing = !remoteExists
+	}
+	if sparse {
+		s.SparseDirs = sparseCheckoutList(path)
+	}
+	return s, true
+}
+
+func annotateWorktreeLegacy(path, branch string) WorktreeStatus {
 	return WorktreeStatus{
 		Dirty:         hasUncommittedChanges(path),
 		LastCommit:    lastCommitTime(path),
